@@ -18,9 +18,9 @@ class Bot(Client):
     def __init__(self):
         super().__init__(
             "contact_bot",
-            api_id=API_ID,
-            api_hash=API_HASH,
-            bot_token=BOT_TOKEN,
+            api_id= "38532278,
+            api_hash= "cf66fdfde13c4ebec1473c3886441274",
+            bot_token= "9257854029:AAEY5dS1BVK4RrRQnEiehBuX5w-Css3XX_0",
             plugins=dict(root="Plugins"),
             workers=200,
             sleep_threshold=15
