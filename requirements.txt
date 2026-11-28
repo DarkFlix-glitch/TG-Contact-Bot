@@ -2,3 +2,6 @@ kurigram
 pytz
 tgcrypto
 aiohttp
+pymongo
+dnspython
+
