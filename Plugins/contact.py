@@ -1290,3 +1290,642 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         target = int(raw_log) if raw_log.lstrip("-").isdigit() else raw_log
         try:
             chat_info = await client.get_chat(target)
+            bot_cache["log_channel"] = chat_info.id
+            await persist_config()
+            safe_title = re.sub(r"[<>]", "", chat_info.title or str(chat_info.id))
+            await message.reply(
+                f"<blockquote>✅ <b><i>{BRAND_NAME} • Log Channel Set!</i></b>\n\n"
+                f"📢 Channel: <b>{safe_title}</b>\n"
+                f"🆔 ID: <code>{chat_info.id}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+            await send_to_log_channel(
+                client,
+                f"<blockquote>🧾 <b><i>{BRAND_NAME} • Log Channel Connected</i></b>\n"
+                f"📢 Channel: <b>{safe_title}</b> (<code>{chat_info.id}</code>)</blockquote>"
+            )
+        except Exception as e:
+            safe_err = re.sub(r"[<>]", "", str(e))
+            await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Log Channel Set Nahi Hua</i></b>\n"
+                "Bot ko channel mein Admin banayein.\n"
+                f"🧾 <code>{safe_err}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+
+    elif step == "await_db_uri" and message.text:
+        raw_input = message.text.strip()
+        admin_states.pop(uid, None)
+        asyncio.create_task(message.delete())
+
+        checking_msg = await message.reply(
+            f"<blockquote>🔍 <b><i>{BRAND_NAME} • DB URL Check Ho Raha Hai...</i></b>\n\n"
+            "✨ Format check &amp; connection verify ho raha hai...</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+        fixed_uri, fixes = _auto_fix_mongo_uri(raw_input)
+        ok, err_detail = await asyncio.to_thread(_test_mongo_connection_sync, fixed_uri)
+
+        if ok:
+            MONGO_URI = fixed_uri
+            os.environ["MONGO_URI"] = fixed_uri
+            _mongo_client = None
+            _config_col = None
+            _users_col = None
+            try:
+                with open(DB_LOCAL_FILE, "w", encoding="utf-8") as f:
+                    f.write(fixed_uri)
+            except Exception:
+                pass
+
+            await init_mongo_cache()
+            fix_line = (
+                "\n🛠️ <b>Khud Sahi Kiya Gaya:</b> " + ", ".join(fixes)
+                if fixes
+                else "\n💎 <b>URL Format:</b> Ekdum Shandaar!"
+            )
+            await checking_msg.edit_text(
+                f"<blockquote>💖 <b><i>{BRAND_NAME} • DB Bilkul Sahi &amp; Connected Hai!</i></b>\n\n"
+                f"🌸 Aapka database live sync ke saath ready hai!{fix_line}</blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+        else:
+            fix_line = (
+                "\n🛠️ <b>Auto-Fix Try Kiya:</b> " + ", ".join(fixes)
+                if fixes
+                else ""
+            )
+            short_err = re.sub(r"[<>]", "", str(err_detail).splitlines()[0])[:140]
+            await checking_msg.edit_text(
+                f"<blockquote>💔 <b><i>{BRAND_NAME} • DB URL Sahi Nahi Hai!</i></b>\n\n"
+                f"⚠️ Connection fail ho gaya—URL, password, ya Atlas Network Access (<code>0.0.0.0/0</code>) check karein.{fix_line}\n"
+                f"🧾 <b>Wajah:</b> <code>{short_err}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+
+    elif step == "await_welcome_text" and message.text:
+        raw_html = message.text.html or message.text
+        bot_cache["welcome_msg"] = raw_html
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>💖 <b><i>{BRAND_NAME} • Welcome Message Updated!</i></b>\n\n"
+            "✨ Ab har <code>/start</code> par yahi pyara sa welcome message jayega.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_welcome_photo":
+        photo_val = ""
+        if message.photo:
+            photo_val = message.photo.file_id
+        elif message.text and message.text.strip().startswith(("http://", "https://")):
+            photo_val = message.text.strip()
+        else:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Photo Ya Image URL Bhejein</i></b></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+
+        bot_cache["welcome_photo"] = photo_val
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>🖼️ <b><i>{BRAND_NAME} • Welcome Banner Updated!</i></b>\n\n"
+            "✨ Ab har <code>/start</code> par aapka naya banner aur welcome text dikhega.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_welcome_buttons" and message.text:
+        parsed_rows = parse_buttons_text(message.text)
+        if not parsed_rows:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Button Format Bhejein</i></b>\n\n"
+                "Example: <code>🎬 Join DarkFlix - https://t.me/allhty4ku</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        bot_cache["welcome_buttons"] = parsed_rows
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>🔘 <b><i>{BRAND_NAME} • Welcome Buttons Saved!</i></b>\n\n"
+            f"✅ Total Button Rows: <b>{len(parsed_rows)}</b></blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_post_content":
+        admin_states[uid] = {
+            "step": "await_post_buttons",
+            "chat_id": message.chat.id,
+            "msg_id": message.id
+        }
+        await message.reply(
+            f"<blockquote>🔘 <b><i>{BRAND_NAME} • Ab Is Post Ke Niche Lagane Wale Buttons Bhejein</i></b>\n\n"
+            "Format:\n"
+            "<code>🎬 Watch / Join - https://t.me/allhty4ku</code>\n"
+            "<i>(Ek hi line mein 2 buttons ke liye <code>|</code> use karein)</i>\n\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+    elif step == "await_post_buttons" and message.text:
+        parsed_rows = parse_buttons_text(message.text)
+        markup = build_markup_from_rows(parsed_rows)
+        if not markup:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Button Bhejein</i></b>\n\n"
+                "Format: <code>Text - https://link</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        src_chat = state["chat_id"]
+        src_msg = state["msg_id"]
+        admin_states.pop(uid, None)
+
+        await client.copy_message(
+            chat_id=uid,
+            from_chat_id=src_chat,
+            message_id=src_msg,
+            reply_markup=markup
+        )
+        await message.reply(
+            f"<blockquote>✅ <b><i>{BRAND_NAME} • Post + Buttons Ready!</i></b>\n\n"
+            "👆 Upar wali post ko seedha apne channel ya group mein forward kar sakte hain.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_fsub_channel" and message.text:
+        raw = message.text.strip()
+        custom_link = ""
+        if "|" in raw:
+            ch_part, custom_link = [p.strip() for p in raw.split("|", 1)]
+        else:
+            ch_part = raw
+
+        chat_target = int(ch_part) if ch_part.lstrip("-").isdigit() else ch_part
+        try:
+            chat_info = await client.get_chat(chat_target)
+            invite = custom_link or chat_info.invite_link
+            if not invite:
+                if chat_info.username:
+                    invite = f"https://t.me/{chat_info.username}"
+                else:
+                    invite = await client.export_chat_invite_link(chat_info.id)
+
+            bot_cache["fsub_channels"] = [
+                c for c in bot_cache.get("fsub_channels", [])
+                if str(c.get("chat_id")) != str(chat_info.id)
+            ]
+            bot_cache["fsub_channels"].append({
+                "chat_id": chat_info.id,
+                "title": chat_info.title or str(chat_info.id),
+                "invite_link": invite
+            })
+            bot_cache["fsub_enabled"] = True
+            await persist_config()
+            admin_states.pop(uid, None)
+            safe_title = re.sub(r"[<>]", "", chat_info.title or str(chat_info.id))
+            await message.reply(
+                f"<blockquote>🔒 <b><i>{BRAND_NAME} • FSub Channel Added &amp; Activated!</i></b>\n\n"
+                f"📢 Channel: <b>{safe_title}</b>\n"
+                f"🆔 ID: <code>{chat_info.id}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+        except Exception as e:
+            safe_err = re.sub(r"[<>]", "", str(e))
+            await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Channel Add Nahi Ho Paya</i></b>\n\n"
+                f"Bot ko channel mein Admin banakar dobara try karein.\n"
+                f"🧾 <code>{safe_err}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+
+    elif step == "await_new_admin_id":
+        new_id = None
+        if message.forward_from:
+            new_id = message.forward_from.id
+        elif message.text and message.text.strip().isdigit():
+            new_id = int(message.text.strip())
+
+        if not new_id:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Admin ID Bhejein</i></b>\n\n"
+                "Numeric Telegram User ID bhejein ya user ka message forward karein.</blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+
+        if new_id in get_all_admin_ids(client):
+            admin_states.pop(uid, None)
+            return await message.reply(
+                f"<blockquote>ℹ️ <b><i>{BRAND_NAME} • Already Admin</i></b>\n\n"
+                f"ID <code>{new_id}</code> pehle se Admin list mein hai.</blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+
+        bot_cache["extra_admins"].append(new_id)
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>👮 <b><i>{BRAND_NAME} • New Co-Admin Added!</i></b>\n\n"
+            f"🆔 Admin ID: <code>{new_id}</code>\n"
+            "✨ Ab yeh bhi <code>/sudo</code> aur user replies manage kar sakte hain.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_keywords" and message.text:
+        kws = [k.strip().lower() for k in message.text.split(",") if k.strip()]
+        if not kws:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Keyword Bhejein</i></b>\n\n"
+                "Kam se kam ek keyword comma (<code>,</code>) ke saath bhejein.</blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        admin_states[uid] = {"step": "await_messages", "keywords": kws}
+        await message.reply(
+            f"<blockquote>✍️ <b><i>{BRAND_NAME} • Auto-Reply Messages Bhejein</i></b>\n\n"
+            "• Ek message ke liye seedha text likhein.\n"
+            "• Multiple messages ke liye <code>||</code> se alag karein.\n\n"
+            "<i>Example:</i>\n"
+            "<code>🎬 Pehla message || 🔥 Doosra message</code></blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+    elif step == "await_messages" and message.text:
+        raw_msgs = [m.strip() for m in message.text.split("||") if m.strip()]
+        if not raw_msgs:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Message Text Bhejein</i></b>\n\n"
+                "Kam se kam ek auto-reply message likhein.</blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        formatted_msgs = [
+            f"<blockquote>✨ <b><i>{BRAND_NAME} • Auto Reply</i></b>\n\n{m}</blockquote>" if "<blockquote" not in m.lower() else m
+            for m in raw_msgs
+        ]
+        kws = state["keywords"]
+        bot_cache["triggers"].append({
+            "keywords": kws,
+            "messages": formatted_msgs
+        })
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>✅ <b><i>{BRAND_NAME} • Trigger Saved!</i></b>\n\n"
+            f"🔑 Keywords: <code>{', '.join(kws)}</code>\n"
+            f"💬 Messages Added: <b>{len(formatted_msgs)}</b></blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_broadcast_msg":
+        admin_states[uid] = {
+            "step": "await_broadcast_buttons",
+            "chat_id": message.chat.id,
+            "msg_id": message.id
+        }
+        await message.reply(
+            f"<blockquote>🔘 <b><i>{BRAND_NAME} • Broadcast Buttons (Optional)</i></b>\n\n"
+            "Agar broadcast ke niche buttons lagane hain toh bhejein:\n"
+            "<code>🎬 Join DarkFlix - https://t.me/allhty4ku</code>\n\n"
+            "⚡ Bina button ke bhejne ke liye <code>skip</code> likh kar bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+    elif step == "await_broadcast_buttons" and message.text:
+        raw_btn = message.text.strip()
+        markup = None if raw_btn.lower() == "skip" else build_markup_from_rows(parse_buttons_text(raw_btn))
+        src_chat = state["chat_id"]
+        src_msg = state["msg_id"]
+        admin_states.pop(uid, None)
+
+        users = list(known_users_set)
+        if not users:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Koi User Saved Nahi Hai</i></b>\n\n"
+                "Abhi broadcast ke liye database/memory mein koi user nahi hai.</blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+
+        status_msg = await message.reply(
+            f"<blockquote>🚀 <b><i>{BRAND_NAME} • Broadcasting to {len(users)} users...</i></b></blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+        sent_count = 0
+        failed_count = 0
+
+        for target_uid in users:
+            try:
+                await client.copy_message(
+                    chat_id=target_uid,
+                    from_chat_id=src_chat,
+                    message_id=src_msg,
+                    reply_markup=markup
+                )
+                sent_count += 1
+                await asyncio.sleep(0.1)
+            except FloodWait as fw:
+                await asyncio.sleep(fw.value + 1)
+                try:
+                    await client.copy_message(
+                        chat_id=target_uid,
+                        from_chat_id=src_chat,
+                        message_id=src_msg,
+                        reply_markup=markup
+                    )
+                    sent_count += 1
+                except Exception:
+                    failed_count += 1
+            except (UserIsBlocked, InputUserDeactivated):
+                failed_count += 1
+            except Exception:
+                failed_count += 1
+
+        await status_msg.edit_text(
+            f"<blockquote>📢 <b><i>{BRAND_NAME} • Broadcast Complete!</i></b>\n\n"
+            f"✅ Delivered: <b>{sent_count}</b>\n"
+            f"⚠️ Failed/Blocked: <b>{failed_count}</b></blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+        await send_to_log_channel(
+            client,
+            f"<blockquote>📢 <b><i>{BRAND_NAME} • BROADCAST SUMMARY</i></b>\n"
+            f"🤖 Via: <b>{_bot_source_label(client)}</b>\n"
+            f"✅ Delivered: <b>{sent_count}</b> • ⚠️ Failed: <b>{failed_count}</b></blockquote>"
+        )
+
+
+# ==================== USER FSUB VERIFY CALLBACK ====================
+@Client.on_callback_query(filters.regex("^user_verify_fsub$"))
+async def verify_user_fsub_cb(client: Client, query: CallbackQuery):
+    uid = query.from_user.id
+    missing = await check_user_fsub(client, uid)
+    if missing:
+        await query.answer("❌ Pehle upar diye gaye saare channels join karein!", show_alert=True)
+        return
+    await query.answer("✅ Verified! Welcome to DarkFlix!", show_alert=False)
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+    await send_welcome_to_user(client, query.message, query.from_user)
+
+
+# ==================== TRIGGER & USER FORWARDING HELPER ====================
+async def forward_message_to_admins(client: Client, message: Message, user_id: int, matched_kw: str | None = None):
+    user = message.from_user
+    safe_name = re.sub(r"[<>]", "", (user.first_name if user else "User") or "User")
+    uname_html = f'<a href="https://t.me/{user.username}">@{user.username}</a>' if (user and user.username) else "No Username"
+    preview_txt = re.sub(r"[<>]", "", (message.text or message.caption or "[Media/File]"))[:500]
+    src_bot = _bot_source_label(client)
+    bot_id = getattr(getattr(client, "me", None), "id", 0)
+
+    for adm_id in get_all_admin_ids(client):
+        try:
+            header_txt = (
+                f"<blockquote>⚡ <b><i>{BRAND_NAME} • Trigger Matched</i></b>\n"
+                f"🤖 Bot: <b>{src_bot}</b>\n"
+                f"🔑 Keyword: <code>{re.sub(r'[<>]', '', matched_kw)}</code>\n"
+                f"👤 User: <a href=\"tg://user?id={user_id}\"><b>{safe_name}</b></a> • {uname_html}\n"
+                f"🆔 User ID: <code>{user_id}</code>\n"
+                f"💬 Message: <code>{preview_txt}</code></blockquote>"
+                if matched_kw
+                else (
+                    f"<blockquote>💬 <b><i>{BRAND_NAME} • User Message</i></b>\n"
+                    f"🤖 Bot: <b>{src_bot}</b>\n"
+                    f"👤 User: <a href=\"tg://user?id={user_id}\"><b>{safe_name}</b></a> • {uname_html}\n"
+                    f"🆔 User ID: <code>{user_id}</code></blockquote>"
+                )
+            )
+            info_msg = await client.send_message(
+                adm_id,
+                header_txt,
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=True
+            )
+            message_memory[(bot_id, adm_id, info_msg.id)] = user_id
+
+            try:
+                fwd = await message.forward(adm_id)
+                message_memory[(bot_id, adm_id, fwd.id)] = user_id
+            except Exception:
+                copied = await message.copy(adm_id)
+                message_memory[(bot_id, adm_id, copied.id)] = user_id
+        except Exception as e:
+            print(f"[Trigger Forward Error -> {adm_id}]: {e}")
+
+    if matched_kw:
+        await send_to_log_channel(
+            client,
+            f"<blockquote>⚡ <b><i>{BRAND_NAME} • TRIGGER EVENT LOG</i></b>\n"
+            f"🤖 Bot: <b>{src_bot}</b>\n"
+            f"🔑 Keyword: <code>{re.sub(r'[<>]', '', matched_kw)}</code>\n"
+            f"👤 User: {_user_link_html(user)} (<code>{user_id}</code>)\n"
+            f"💬 Incoming: <code>{preview_txt}</code></blockquote>"
+        )
+
+
+# ==================== STRICT USER MESSAGES, FSUB & TRIGGERS ====================
+@Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel", "clone"]))
+async def strict_user_message_handler(client: Client, message: Message):
+    if not bot_cache["mongo_ready"] and MONGO_URI:
+        asyncio.create_task(init_mongo_cache())
+
+    user_id = message.from_user.id
+    asyncio.create_task(track_user_async(user_id))
+
+    missing_fsub = await check_user_fsub(client, user_id)
+    if missing_fsub:
+        safe_name = re.sub(r"[<>]", "", message.from_user.first_name or "User")
+        await message.reply(
+            f"<blockquote>🔒 <b><i>{BRAND_NAME} • Channel Join Required</i></b>\n\n"
+            f"👋 Hello <b>{safe_name}</b>, bot use karne ke liye pehle hamare official channel(s) join karein aur niche <b>Verify</b> dabayein:</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=build_fsub_keyboard(missing_fsub)
+        )
+        await log_outgoing_to_user(client, user_id, "FSub Blocked User Msg", message.text or "[Media]")
+        return
+
+    matched_kw = None
+    if message.text and not message.text.startswith("/"):
+        text_lower = message.text.lower().strip()
+        for item in bot_cache["triggers"]:
+            hit = next((kw for kw in item["keywords"] if kw in text_lower), None)
+            if hit:
+                matched_kw = hit
+                for msg_text in item["messages"]:
+                    await message.reply(msg_text, parse_mode=enums.ParseMode.HTML)
+                    await log_outgoing_to_user(client, user_id, f"Auto-Reply ({hit})", msg_text)
+                break
+
+    try:
+        if matched_kw:
+            await forward_message_to_admins(client, message, user_id, matched_kw=matched_kw)
+        else:
+            await forward_message_to_admins(client, message, user_id, matched_kw=None)
+
+        current_time = time.time()
+        if current_time - user_cooldowns.get(user_id, 0) >= FIXED_COOLDOWN:
+            wait_txt = f"{BRAND_NAME} • Owner Will Reply Soon.. ({MAIN_CHANNEL})"
+            await message.reply(
+                f"<blockquote>✨ <b><i>{BRAND_NAME} • Owner Will Reply Soon</i></b>.. 💎\n"
+                f"📺 <code>{MAIN_CHANNEL}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+            user_cooldowns[user_id] = current_time
+            await log_outgoing_to_user(client, user_id, "Cooldown Notice Sent", wait_txt)
+        else:
+            await log_outgoing_to_user(
+                client,
+                user_id,
+                "Cooldown Active (Notice Skipped)",
+                f"User msg: {(message.text or message.caption or '[Media]')[:160]}"
+            )
+
+        if len(message_memory) > MAX_MEMORY_LIMIT:
+            for key in list(message_memory.keys())[:80]:
+                del message_memory[key]
+        if len(user_cooldowns) > MAX_MEMORY_LIMIT:
+            for key in list(user_cooldowns.keys())[:80]:
+                del user_cooldowns[key]
+
+    except Exception as e:
+        safe_err = re.sub(r"[<>]", "", str(e))
+        await message.reply(
+            f"<blockquote>❌ <b><i>{BRAND_NAME} Error</i></b>\n\n<code>{safe_err}</code></blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+
+@Client.on_message(filters.private & dynamic_admin_filter & filters.reply)
+async def reply_to_user(client: Client, message: Message):
+    replied_msg = message.reply_to_message
+    if not replied_msg:
+        return await message.reply(
+            f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Reply Required</i></b>\n\n"
+            "Kisi user ke message par reply karke message bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+    bot_id = getattr(getattr(client, "me", None), "id", 0)
+    user_id = message_memory.get((bot_id, message.chat.id, replied_msg.id))
+    if not user_id and replied_msg.forward_from:
+        user_id = replied_msg.forward_from.id
+    if not user_id:
+        return await message.reply(
+            f"<blockquote>❌ <b><i>{BRAND_NAME} • User ID Not Detected</i></b></blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+    try:
+        await message.copy(user_id)
+        await message.reply(
+            f"<blockquote>✅ <b><i>{BRAND_NAME} • Delivered</i></b></blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+        await log_outgoing_to_user(
+            client,
+            user_id,
+            f"Admin Reply (From {message.from_user.id})",
+            message.text or message.caption or "[Media Reply]",
+            source_msg=message
+        )
+    except Exception as e:
+        safe_err = re.sub(r"[<>]", "", str(e))
+        await message.reply(
+            f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Error Sending to User</i></b>\n\n<code>{safe_err}</code></blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+
+# ==================== MULTI-BOT CLONING ENGINE ====================
+async def start_single_clone(bot_token: str) -> tuple[bool, dict, str]:
+    clean_token = (bot_token or "").strip()
+    if not clean_token or ":" not in clean_token:
+        return False, {}, "Invalid bot token format"
+
+    if clean_token in active_clone_clients:
+        existing = active_clone_clients[clean_token]
+        me = getattr(existing, "me", None)
+        if me:
+            return True, {
+                "bot_id": me.id,
+                "bot_username": f"@{me.username}" if me.username else "No Username",
+                "bot_name": me.first_name or "Clone Bot"
+            }, "Already Running"
+
+    session_tag = f"clone_{clean_token.split(':', 1)[0]}"
+    clone_client = Client(
+        name=session_tag,
+        api_id=API_ID,
+        api_hash=API_HASH,
+        bot_token=clean_token,
+        plugins=dict(PLUGINS_CFG),
+        in_memory=True,
+        workers=50,
+        sleep_threshold=15
+    )
+
+    try:
+        await clone_client.start()
+        me = await clone_client.get_me()
+        clone_client.me = me
+        active_clone_clients[clean_token] = clone_client
+
+        for item in bot_cache.get("clones", []):
+            if item.get("bot_token") == clean_token and item.get("owner_id"):
+                clone_owners_by_bot_id[me.id] = int(item["owner_id"])
+                break
+
+        return True, {
+            "bot_id": me.id,
+            "bot_username": f"@{me.username}" if me.username else "No Username",
+            "bot_name": me.first_name or "Clone Bot"
+        }, "Started"
+    except Exception as e:
+        try:
+            await clone_client.stop()
+        except Exception:
+            pass
+        return False, {}, str(e)
+
+
+async def stop_single_clone(bot_token: str):
+    client_obj = active_clone_clients.pop(bot_token, None)
+    if client_obj:
+        try:
+            await client_obj.stop()
+        except Exception:
+            pass
+
+
+async def auto_start_saved_clones():
+    await asyncio.sleep(2)
+    if not bot_cache.get("mongo_ready") and MONGO_URI:
+        await init_mongo_cache()
+    saved_clones = list(bot_cache.get("clones", []))
+    for item in saved_clones:
+        token = (item.get("bot_token") or "").strip()
+        if item.get("bot_id") and item.get("owner_id"):
+            clone_owners_by_bot_id[int(item["bot_id"])] = int(item["owner_id"])
+        if token and token not in active_clone_clients:
+            ok, info, st = await start_single_clone(token)
+            if ok and info.get("bot_id"):
+                await send_to_log_channel(
+                    active_clone_clients[token],
+                    f"<blockquote>🔄 <b><i>{BRAND_NAME} • AUTO-RESTARTED CLONE</i></b>\n"
+                    f"🤖 Clone: <b>{re.sub(r'[<>]', '', info.get('bot_name') or 'Clone')}</b> ({info.get('bot_username')})\n"
+                    f"📌 Status: <b>{st}</b> • 👤 Owner: <code>{item.get('owner_id')}</code></blockquote>"
+                )
+            await asyncio.sleep(0.5)
