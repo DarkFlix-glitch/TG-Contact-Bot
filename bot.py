@@ -18,9 +18,9 @@ class Bot(Client):
     def __init__(self):
         super().__init__(
             "contact_bot",
-            api_id=,
-            api_hash=,
-            bot_token=,
+            api_id=API_ID,
+            api_hash=API_HASH,
+            bot_token=BOT_TOKEN,
             plugins=dict(root="Plugins"),
             workers=200,
             sleep_threshold=15
@@ -52,3 +52,4 @@ class Bot(Client):
 
 if __name__ == "__main__":
     Bot().run()
+    
