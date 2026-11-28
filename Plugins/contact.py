@@ -1,6 +1,8 @@
 import asyncio
 import os
+import re
 import time
+from urllib.parse import quote_plus, urlsplit, urlunsplit
 from pyrogram import Client, filters, enums
 from pyrogram.errors import FloodWait, UserIsBlocked, InputUserDeactivated
 from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -9,6 +11,7 @@ from config import ADMIN
 
 MONGO_URI = os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI") or ""
 MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", "tg_contact_bot")
+DB_LOCAL_FILE = "db_uri.txt"
 
 
 def _normalize_admins(raw_admin):
@@ -68,6 +71,67 @@ bot_cache = {
 _mongo_client = None
 _config_col = None
 _users_col = None
+
+
+def _auto_fix_mongo_uri(raw_uri: str) -> tuple[str, list[str]]:
+    fixes = []
+    cleaned = (raw_uri or "").strip()
+    uri = re.sub(r"\s+", "", cleaned)
+    if cleaned != uri:
+        fixes.append("extra spaces/newlines hataye gaye")
+
+    if not uri.startswith(("mongodb://", "mongodb+srv://")):
+        if "@cluster" in uri or ".mongodb.net" in uri:
+            uri = "mongodb+srv://" + uri.lstrip(":/")
+            fixes.append("<code>mongodb+srv://</code> prefix joda gaya")
+        else:
+            uri = "mongodb://" + uri.lstrip(":/")
+            fixes.append("<code>mongodb://</code> prefix joda gaya")
+
+    if "://" in uri and "@" in uri.split("://", 1)[1]:
+        scheme, rest = uri.split("://", 1)
+        creds_part, host_part = rest.rsplit("@", 1)
+        if ":" in creds_part:
+            user, pwd = creds_part.split(":", 1)
+            safe_pwd = quote_plus(pwd)
+            if safe_pwd != pwd:
+                uri = f"{scheme}://{user}:{safe_pwd}@{host_part}"
+                fixes.append("password ke special characters encode kiye gaye")
+
+    parts = urlsplit(uri)
+    if parts.scheme == "mongodb+srv" and "retrywrites" not in parts.query.lower():
+        new_query = (
+            f"{parts.query}&retryWrites=true&w=majority"
+            if parts.query
+            else "retryWrites=true&w=majority"
+        )
+        uri = urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+        fixes.append("<code>retryWrites=true&amp;w=majority</code> add kiya gaya")
+
+    return uri, fixes
+
+
+def _test_mongo_connection_sync(uri: str) -> tuple[bool, str]:
+    client = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
+    try:
+        client.admin.command("ping")
+        return True, "OK"
+    except Exception as e:
+        return False, str(e)
+    finally:
+        client.close()
+
+
+# Startup par agar pehle kabhi /sudo se DB URL save kiya ho toh load karein
+if not MONGO_URI and os.path.exists(DB_LOCAL_FILE):
+    try:
+        with open(DB_LOCAL_FILE, "r", encoding="utf-8") as f:
+            saved_uri = f.read().strip()
+            if saved_uri:
+                MONGO_URI = saved_uri
+                os.environ["MONGO_URI"] = saved_uri
+    except Exception:
+        pass
 
 
 def get_collections():
@@ -181,6 +245,7 @@ def sudo_keyboard():
             InlineKeyboardButton("🔄 Sync DB", callback_data="sudo_sync")
         ],
         [
+            InlineKeyboardButton("🗄️ Set DB", callback_data="sudo_set_db"),
             InlineKeyboardButton("❌ Close Panel", callback_data="sudo_close")
         ]
     ])
@@ -228,6 +293,17 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
             "✨ Apna action niche buttons se chunein:</blockquote>"
         )
         await query.message.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
+        await query.answer()
+
+    elif data == "sudo_set_db":
+        admin_states[PRIMARY_ADMIN] = {"step": "await_db_uri"}
+        await query.message.edit_text(
+            "<blockquote>🗄️ <b><i>SET &amp; CHECK DATABASE URL</i></b>\n\n"
+            "✨ Apna MongoDB URL bhejein—agar format mein koi chhoti kami hogi toh bot khud fix karke check karega.\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
         await query.answer()
 
     elif data == "sudo_sync":
@@ -338,13 +414,71 @@ async def cancel_admin_state(client: Client, message: Message):
 
 @Client.on_message(filters.private & admin_filter & ~filters.reply)
 async def handle_admin_wizard_inputs(client: Client, message: Message):
+    global MONGO_URI, _mongo_client, _config_col, _users_col
     state = admin_states.get(PRIMARY_ADMIN)
     if not state:
         return
 
     step = state.get("step")
 
-    if step == "await_keywords" and message.text:
+    if step == "await_db_uri" and message.text:
+        raw_input = message.text.strip()
+        admin_states.pop(PRIMARY_ADMIN, None)
+
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+        checking_msg = await message.reply(
+            "<blockquote>🔍 <b><i>DB URL Check Ho Raha Hai...</i></b>\n\n"
+            "✨ Format aur MongoDB connection verify kiya ja raha hai, kripya thoda rukhein...</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+        fixed_uri, fixes = _auto_fix_mongo_uri(raw_input)
+        ok, err_detail = await asyncio.to_thread(_test_mongo_connection_sync, fixed_uri)
+
+        if ok:
+            MONGO_URI = fixed_uri
+            os.environ["MONGO_URI"] = fixed_uri
+            _mongo_client = None
+            _config_col = None
+            _users_col = None
+            try:
+                with open(DB_LOCAL_FILE, "w", encoding="utf-8") as f:
+                    f.write(fixed_uri)
+            except Exception:
+                pass
+
+            await init_mongo_cache()
+            fix_line = (
+                "\n🛠️ <b>Khud Sahi Kiya Gaya:</b> " + ", ".join(fixes)
+                if fixes
+                else "\n💎 <b>URL Format:</b> Ekdum Shandaar!"
+            )
+            await checking_msg.edit_text(
+                f"<blockquote>💖 <b><i>DB Bilkul Sahi &amp; Connected Hai!</i></b>\n\n"
+                f"🌸 Aapka MongoDB database safaltapoorvak jud gaya hai aur bot ab live sync ke saath ready hai!{fix_line}</blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+        else:
+            fix_line = (
+                "\n🛠️ <b>Auto-Fix Try Kiya:</b> " + ", ".join(fixes)
+                if fixes
+                else ""
+            )
+            short_err = str(err_detail).splitlines()[0][:140]
+            await checking_msg.edit_text(
+                f"<blockquote>💔 <b><i>DB URL Sahi Nahi Hai!</i></b>\n\n"
+                f"⚠️ Connection nahi ho paya—kripya URL, username/password, ya MongoDB Atlas Network Access (<code>0.0.0.0/0</code>) check karein.{fix_line}\n"
+                f"🧾 <b>Wajah:</b> <code>{short_err}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+
+    elif step == "await_keywords" and message.text:
         kws = [k.strip().lower() for k in message.text.split(",") if k.strip()]
         if not kws:
             return await message.reply("⚠️ Kam se kam ek valid keyword bhejein.")
@@ -490,4 +624,3 @@ async def reply_to_user(client: Client, message: Message):
         await message.copy(user_id)
     except Exception as e:
         await message.reply(f"⚠️ **Error sending to user:**\n`{e}`")
-
