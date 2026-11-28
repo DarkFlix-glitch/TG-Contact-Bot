@@ -1,7 +1,9 @@
 import os
+import asyncio
 from pyrogram import Client
 from aiohttp import web
 from config import API_ID, API_HASH, BOT_TOKEN, ADMIN
+from Plugins import contact as contact_mod
 
 routes = web.RouteTableDef()
 
@@ -34,12 +36,15 @@ class Bot(Client):
             print("Web server started.")
         except Exception as e:
             print(f"Web server error: {e}")
-            
+
         await super().start(*args, **kwargs)
-        
+
         me = await self.get_me()
         print(f"Bot Started as {me.first_name}")
-        
+
+        asyncio.create_task(contact_mod.init_mongo_cache())
+        asyncio.create_task(contact_mod.auto_start_saved_clones())
+
         if ADMIN:
             try:
                 await self.send_message(ADMIN, f"**🤖 {me.first_name} Contact Bot is started...**")
