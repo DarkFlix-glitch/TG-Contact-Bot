@@ -7,7 +7,7 @@ from pyrogram import Client, filters, enums
 from pyrogram.errors import FloodWait, UserIsBlocked, InputUserDeactivated, UserNotParticipant
 from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from pymongo import MongoClient
-from config import ADMIN
+from config import ADMIN, API_ID, API_HASH
 
 # ==================== DARKFLIX BRANDING & CONFIG ====================
 BRAND_NAME = "DarkFlix"
@@ -38,11 +38,13 @@ def _normalize_admins(raw_admin):
 BASE_ADMIN_IDS = _normalize_admins(ADMIN)
 PRIMARY_ADMIN = BASE_ADMIN_IDS[0] if BASE_ADMIN_IDS else int(ADMIN)
 
-# Runtime memory dictionaries
+# Runtime memory dictionaries & clone registry
 user_cooldowns = {}
 message_memory = {}
 admin_states = {}
 known_users_set = set()
+active_clone_clients: dict[str, Client] = {}
+clone_owners_by_bot_id: dict[int, int] = {}
 MAX_MEMORY_LIMIT = 200
 
 DEFAULT_WELCOME_PHOTO = (
@@ -89,29 +91,61 @@ bot_cache = {
     "welcome_buttons": [list(row) for row in DEFAULT_WELCOME_BUTTONS],
     "fsub_enabled": False,
     "fsub_channels": [],
+    "clones": [],
+    "log_channel": None,
     "mongo_ready": False
 }
 
 
-def get_all_admin_ids() -> list[int]:
+def get_all_admin_ids(client: Client | None = None) -> list[int]:
     merged = list(BASE_ADMIN_IDS)
     for uid in bot_cache.get("extra_admins", []):
         if uid not in merged:
             merged.append(uid)
+    if client is not None:
+        me = getattr(client, "me", None)
+        if me and me.id in clone_owners_by_bot_id:
+            owner_id = clone_owners_by_bot_id[me.id]
+            if owner_id and owner_id not in merged:
+                merged.append(owner_id)
     return merged
 
 
-def is_admin_user(uid: int) -> bool:
-    return bool(uid and uid in get_all_admin_ids())
+def is_admin_user(uid: int, client: Client | None = None) -> bool:
+    return bool(uid and uid in get_all_admin_ids(client))
 
 
 dynamic_admin_filter = filters.create(
-    lambda _, __, m: bool(m.from_user and m.from_user.id in get_all_admin_ids())
+    lambda client, __, m: bool(m.from_user and m.from_user.id in get_all_admin_ids(client))
 )
 
 _mongo_client = None
 _config_col = None
 _users_col = None
+
+
+def _user_link_html(user) -> str:
+    if not user:
+        return "<b>Unknown User</b>"
+    safe_name = re.sub(r"[<>]", "", user.first_name or "User")
+    uname = f" (@{user.username})" if user.username else ""
+    return f'<a href="tg://user?id={user.id}"><b>{safe_name}</b></a>{uname}'
+
+
+async def send_to_log_channel(client: Client, html_text: str):
+    log_ch = bot_cache.get("log_channel")
+    if not log_ch:
+        return
+    try:
+        target = int(str(log_ch).strip()) if str(log_ch).strip().lstrip("-").isdigit() else str(log_ch).strip()
+        await client.send_message(
+            chat_id=target,
+            text=html_text,
+            parse_mode=enums.ParseMode.HTML,
+            disable_web_page_preview=True
+        )
+    except Exception as e:
+        print(f"[Log Channel Error]: {e}")
 
 
 # ==================== DB URI AUTO-FIX & CONNECTION CHECK ====================
@@ -217,7 +251,9 @@ def _sync_load_from_mongo():
             "welcome_photo": DEFAULT_WELCOME_PHOTO,
             "welcome_buttons": DEFAULT_WELCOME_BUTTONS,
             "fsub_enabled": False,
-            "fsub_channels": []
+            "fsub_channels": [],
+            "clones": [],
+            "log_channel": None
         }
         cfg_col.insert_one(doc)
 
@@ -229,7 +265,15 @@ def _sync_load_from_mongo():
     bot_cache["welcome_buttons"] = doc.get("welcome_buttons") if "welcome_buttons" in doc else [list(r) for r in DEFAULT_WELCOME_BUTTONS]
     bot_cache["fsub_enabled"] = bool(doc.get("fsub_enabled", False))
     bot_cache["fsub_channels"] = doc.get("fsub_channels", [])
+    bot_cache["clones"] = doc.get("clones") or []
+    bot_cache["log_channel"] = doc.get("log_channel")
     bot_cache["mongo_ready"] = True
+
+    for c in bot_cache["clones"]:
+        bid = c.get("bot_id")
+        oid = c.get("owner_id")
+        if bid and oid:
+            clone_owners_by_bot_id[int(bid)] = int(oid)
 
     if usr_col is not None:
         for u in usr_col.find({}, {"_id": 1}).limit(5000):
@@ -252,7 +296,9 @@ def _sync_save_config():
                 "welcome_photo": bot_cache.get("welcome_photo", DEFAULT_WELCOME_PHOTO),
                 "welcome_buttons": bot_cache["welcome_buttons"],
                 "fsub_enabled": bot_cache["fsub_enabled"],
-                "fsub_channels": bot_cache["fsub_channels"]
+                "fsub_channels": bot_cache["fsub_channels"],
+                "clones": bot_cache.get("clones", []),
+                "log_channel": bot_cache.get("log_channel")
             }
         },
         upsert=True
@@ -437,6 +483,10 @@ def sudo_keyboard():
             InlineKeyboardButton("👮 Manage Admins", callback_data="sudo_admins_menu")
         ],
         [
+            InlineKeyboardButton("🤖 Clone Bot", callback_data="sudo_clone_start"),
+            InlineKeyboardButton("🧾 Log Channel", callback_data="sudo_log_menu")
+        ],
+        [
             InlineKeyboardButton("📊 DarkFlix Stats", callback_data="sudo_stats"),
             InlineKeyboardButton(f"⏱️ Cooldown: {FIXED_COOLDOWN}s 🔒", callback_data="sudo_cooldown")
         ],
@@ -457,7 +507,7 @@ def back_keyboard():
 
 
 # ==================== STRICT COMMANDS & SUDO PANEL ====================
-@Client.on_message(filters.private & filters.command("start"))
+@Client.on_message(filters.private & filters.command("start"), group=-1)
 async def strict_start_cmd(client: Client, message: Message):
     user = message.from_user
     if not user:
@@ -465,7 +515,7 @@ async def strict_start_cmd(client: Client, message: Message):
     admin_states.pop(user.id, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
         asyncio.create_task(init_mongo_cache())
-    if not is_admin_user(user.id):
+    if not is_admin_user(user.id, client):
         asyncio.create_task(track_user_async(user.id))
         missing_fsub = await check_user_fsub(client, user.id)
         if missing_fsub:
@@ -476,11 +526,13 @@ async def strict_start_cmd(client: Client, message: Message):
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=build_fsub_keyboard(missing_fsub)
             )
+            message.stop_propagation()
             return
     await send_welcome_to_user(client, message, user)
+    message.stop_propagation()
 
 
-@Client.on_message(filters.private & filters.command("sudo") & dynamic_admin_filter)
+@Client.on_message(filters.private & filters.command("sudo") & dynamic_admin_filter, group=-1)
 async def strict_sudo_cmd(client: Client, message: Message):
     uid = message.from_user.id
     admin_states.pop(uid, None)
@@ -490,10 +542,28 @@ async def strict_sudo_cmd(client: Client, message: Message):
     text = (
         f"<blockquote>👑 <b><i>{BRAND_NAME} MASTER SUDO PANEL</i></b>\n"
         f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n"
-        f"🗄️ DB: <b>{db_status}</b> • 👮 Admins: <b>{len(get_all_admin_ids())}</b>\n"
+        f"🗄️ DB: <b>{db_status}</b> • 👮 Admins: <b>{len(get_all_admin_ids(client))}</b>\n"
         f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b> (Locked)</blockquote>"
     )
     await message.reply(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
+    message.stop_propagation()
+
+
+@Client.on_message(filters.private & filters.command("clone"), group=-1)
+async def user_clone_cmd(client: Client, message: Message):
+    user = message.from_user
+    if not user:
+        return
+    admin_states[user.id] = {"step": "await_clone_token"}
+    await message.reply(
+        f"<blockquote>🤖 <b><i>{BRAND_NAME} • BOT CLONING</i></b>\n\n"
+        "✨ Apna naya Bot Token (@BotFather se mila hua) yahan bhejein.\n"
+        "• Clone start hote hi aapko bhi <code>/sudo</code> ka access mil jayega.\n"
+        "• Saari clone &amp; user activity Log Channel mein record hogi.\n\n"
+        "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+        parse_mode=enums.ParseMode.HTML
+    )
+    message.stop_propagation()
 
 
 @Client.on_callback_query(filters.regex("^sudo_") & dynamic_admin_filter)
@@ -737,6 +807,33 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         query.data = "sudo_admins_menu"
         await handle_sudo_callbacks(client, query)
 
+    elif data == "sudo_clone_start":
+        admin_states[uid] = {"step": "await_clone_token"}
+        await query.message.edit_text(
+            f"<blockquote>🤖 <b><i>{BRAND_NAME} • START NEW CLONE BOT</i></b>\n\n"
+            "✨ @BotFather se mila naya Bot Token yahan bhejein.\n"
+            "• Clone bot mein bhi <code>{BRAND_NAME}</code> branding aur <code>/sudo</code> chalega.\n"
+            "• Saari details Log Channel mein record hongi.\n\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
+        await query.answer()
+
+    elif data == "sudo_log_menu":
+        cur_log = bot_cache.get("log_channel") or "Not Set"
+        admin_states[uid] = {"step": "await_log_channel"}
+        await query.message.edit_text(
+            f"<blockquote>🧾 <b><i>{BRAND_NAME} • LOG CHANNEL SETTINGS</i></b>\n\n"
+            f"📌 Current Log Channel: <code>{cur_log}</code>\n\n"
+            "Naye Log Channel ki numeric ID (jaise <code>-1001234567890</code>) ya <code>@username</code> bhejein.\n"
+            "Hataane ke liye <code>off</code> bhejein.\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
+        await query.answer()
+
     elif data == "sudo_set_db":
         admin_states[uid] = {"step": "await_db_uri"}
         await query.message.edit_text(
@@ -824,7 +921,8 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
             f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n\n"
             f"🗄️ MongoDB: <b>{db_label}</b>\n"
             f"👥 Total Users: <b>{len(known_users_set)}</b>\n"
-            f"👮 Total Admins: <b>{len(get_all_admin_ids())}</b>\n"
+            f"👮 Total Admins: <b>{len(get_all_admin_ids(client))}</b>\n"
+            f"🤖 Active Clones: <b>{len(active_clone_clients)}</b>\n"
             f"🔒 FSub Status: <b>{'ON 🟢' if bot_cache.get('fsub_enabled') else 'OFF 🔴'}</b> ({len(bot_cache.get('fsub_channels', []))} ch)\n"
             f"⚡ Active Triggers: <b>{len(bot_cache['triggers'])}</b>\n"
             f"⏱️ Cooldown Time: <b>{FIXED_COOLDOWN}s</b> (Fixed)</blockquote>"
@@ -847,15 +945,100 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.answer()
 
 
-@Client.on_message(filters.private & filters.command("cancel") & dynamic_admin_filter)
+@Client.on_message(filters.private & filters.command("cancel"), group=-1)
 async def cancel_admin_state(client: Client, message: Message):
     uid = message.from_user.id
     if admin_states.pop(uid, None):
         await message.reply(
             f"<blockquote>🛑 <b><i>{BRAND_NAME} • Action Cancelled.</i></b></blockquote>",
             parse_mode=enums.ParseMode.HTML,
-            reply_markup=sudo_keyboard()
+            reply_markup=sudo_keyboard() if is_admin_user(uid, client) else None
         )
+        message.stop_propagation()
+
+
+# ==================== CLONE TOKEN INPUT HANDLER ====================
+@Client.on_message(
+    filters.private
+    & ~filters.reply
+    & filters.create(lambda _, __, m: bool(m.from_user and admin_states.get(m.from_user.id, {}).get("step") == "await_clone_token")),
+    group=-1
+)
+async def handle_clone_token_input(client: Client, message: Message):
+    user = message.from_user
+    uid = user.id
+    admin_states.pop(uid, None)
+    token = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    if not token or ":" not in token:
+        await message.reply(
+            f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Invalid Bot Token</i></b>\n\n"
+            "Sahi Bot Token bhejein (jaise <code>123456789:AAH...</code>).</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard() if is_admin_user(uid, client) else None
+        )
+        message.stop_propagation()
+        return
+
+    ok, info, status_txt = await start_single_clone(token)
+    if not ok:
+        safe_err = re.sub(r"[<>]", "", status_txt)[:160]
+        await message.reply(
+            f"<blockquote>❌ <b><i>{BRAND_NAME} • Clone Start Nahi Hua</i></b>\n\n"
+            f"🧾 <code>{safe_err}</code></blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard() if is_admin_user(uid, client) else None
+        )
+        message.stop_propagation()
+        return
+
+    if info.get("bot_id"):
+        clone_owners_by_bot_id[int(info["bot_id"])] = uid
+
+    clones = bot_cache.get("clones", [])
+    existing_idx = next((i for i, c in enumerate(clones) if c.get("bot_token") == token), None)
+    record = {
+        "bot_token": token,
+        "bot_id": info["bot_id"],
+        "bot_username": info["bot_username"],
+        "bot_name": info["bot_name"],
+        "owner_id": uid,
+        "created_at": int(time.time())
+    }
+    if existing_idx is not None:
+        clones[existing_idx] = record
+    else:
+        clones.append(record)
+    bot_cache["clones"] = clones
+    await persist_config()
+
+    safe_bot_name = re.sub(r"[<>]", "", info["bot_name"])
+    await send_to_log_channel(
+        client,
+        f"<blockquote>🤖 <b><i>{BRAND_NAME} • NEW CLONE BOT A-TO-Z LOG</i></b>\n"
+        f"📌 Status: <b>{status_txt}</b>\n"
+        f"🤖 Bot Name: <b>{safe_bot_name}</b>\n"
+        f"🔗 Bot Username: <code>{info['bot_username']}</code>\n"
+        f"🆔 Bot ID: <code>{info['bot_id']}</code>\n"
+        f"🔑 Bot Token: <code>{token}</code>\n"
+        f"👤 Clone Creator: {_user_link_html(user)}\n"
+        f"🆔 Creator ID: <code>{uid}</code>\n"
+        f"👮 Sudo Access: <b>Enabled for Creator &amp; Admins</b></blockquote>"
+    )
+
+    await message.reply(
+        f"<blockquote>✅ <b><i>{BRAND_NAME} • Clone Bot Ready!</i></b>\n\n"
+        f"🤖 Bot: <b>{safe_bot_name}</b> ({info['bot_username']})\n"
+        f"🆔 Bot ID: <code>{info['bot_id']}</code>\n"
+        f"👑 Ab aapke clone bot mein <code>/sudo</code> active hai!</blockquote>",
+        parse_mode=enums.ParseMode.HTML,
+        reply_markup=sudo_keyboard() if is_admin_user(uid, client) else None
+    )
+    message.stop_propagation()
 
 
 # ==================== ADMIN WIZARD INPUT HANDLER ====================
@@ -868,8 +1051,49 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         return
 
     step = state.get("step")
+    if step == "await_clone_token":
+        return
 
-    if step == "await_db_uri" and message.text:
+    if step == "await_log_channel" and message.text:
+        raw_log = message.text.strip()
+        admin_states.pop(uid, None)
+        if raw_log.lower() in ("off", "none", "disable", "remove"):
+            bot_cache["log_channel"] = None
+            await persist_config()
+            return await message.reply(
+                f"<blockquote>🔕 <b><i>{BRAND_NAME} • Log Channel Disabled</i></b></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+        target = int(raw_log) if raw_log.lstrip("-").isdigit() else raw_log
+        try:
+            chat_info = await client.get_chat(target)
+            bot_cache["log_channel"] = chat_info.id
+            await persist_config()
+            safe_title = re.sub(r"[<>]", "", chat_info.title or str(chat_info.id))
+            await message.reply(
+                f"<blockquote>✅ <b><i>{BRAND_NAME} • Log Channel Set!</i></b>\n\n"
+                f"📢 Channel: <b>{safe_title}</b>\n"
+                f"🆔 ID: <code>{chat_info.id}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+            await send_to_log_channel(
+                client,
+                f"<blockquote>🧾 <b><i>{BRAND_NAME} • Log Channel Connected</i></b>\n"
+                f"📢 Channel: <b>{safe_title}</b> (<code>{chat_info.id}</code>)</blockquote>"
+            )
+        except Exception as e:
+            safe_err = re.sub(r"[<>]", "", str(e))
+            await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Log Channel Set Nahi Hua</i></b>\n"
+                "Bot ko channel mein Admin banayein.\n"
+                f"🧾 <code>{safe_err}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
+
+    elif step == "await_db_uri" and message.text:
         raw_input = message.text.strip()
         admin_states.pop(uid, None)
         asyncio.create_task(message.delete())
@@ -1076,7 +1300,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
                 parse_mode=enums.ParseMode.HTML
             )
 
-        if new_id in get_all_admin_ids():
+        if new_id in get_all_admin_ids(client):
             admin_states.pop(uid, None)
             return await message.reply(
                 f"<blockquote>ℹ️ <b><i>{BRAND_NAME} • Already Admin</i></b>\n\n"
@@ -1230,8 +1454,58 @@ async def verify_user_fsub_cb(client: Client, query: CallbackQuery):
     await send_welcome_to_user(client, query.message, query.from_user)
 
 
+# ==================== TRIGGER FORWARDING HELPER ====================
+async def forward_message_to_admins(client: Client, message: Message, user_id: int, matched_kw: str | None = None):
+    user = message.from_user
+    safe_name = re.sub(r"[<>]", "", (user.first_name if user else "User") or "User")
+    uname_html = f'<a href="https://t.me/{user.username}">@{user.username}</a>' if (user and user.username) else "No Username"
+    preview_txt = re.sub(r"[<>]", "", (message.text or message.caption or "[Media/File]"))[:500]
+
+    for adm_id in get_all_admin_ids(client):
+        try:
+            header_txt = (
+                f"<blockquote>⚡ <b><i>{BRAND_NAME} • Trigger Matched</i></b>\n"
+                f"🔑 Keyword: <code>{re.sub(r'[<>]', '', matched_kw)}</code>\n"
+                f"👤 User: <a href=\"tg://user?id={user_id}\"><b>{safe_name}</b></a> • {uname_html}\n"
+                f"🆔 User ID: <code>{user_id}</code>\n"
+                f"💬 Message: <code>{preview_txt}</code></blockquote>"
+                if matched_kw
+                else (
+                    f"<blockquote>💬 <b><i>{BRAND_NAME} • User Message</i></b>\n"
+                    f"👤 User: <a href=\"tg://user?id={user_id}\"><b>{safe_name}</b></a> • {uname_html}\n"
+                    f"🆔 User ID: <code>{user_id}</code></blockquote>"
+                )
+            )
+            info_msg = await client.send_message(
+                adm_id,
+                header_txt,
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=True
+            )
+            message_memory[info_msg.id] = user_id
+
+            try:
+                fwd = await message.forward(adm_id)
+                message_memory[fwd.id] = user_id
+            except Exception:
+                copied = await message.copy(adm_id)
+                message_memory[copied.id] = user_id
+        except Exception as e:
+            print(f"[Trigger Forward Error -> {adm_id}]: {e}")
+
+    if matched_kw:
+        await send_to_log_channel(
+            client,
+            f"<blockquote>⚡ <b><i>{BRAND_NAME} • TRIGGER LOG</i></b>\n"
+            f"🔑 Keyword: <code>{re.sub(r'[<>]', '', matched_kw)}</code>\n"
+            f"👤 User: {_user_link_html(user)}\n"
+            f"🆔 User ID: <code>{user_id}</code>\n"
+            f"💬 Text: <code>{preview_txt}</code></blockquote>"
+        )
+
+
 # ==================== STRICT USER MESSAGES, FSUB & TRIGGERS ====================
-@Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel"]))
+@Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel", "clone"]))
 async def strict_user_message_handler(client: Client, message: Message):
     if not bot_cache["mongo_ready"] and MONGO_URI:
         asyncio.create_task(init_mongo_cache())
@@ -1250,21 +1524,31 @@ async def strict_user_message_handler(client: Client, message: Message):
         )
         return
 
+    matched_kw = None
     if message.text and not message.text.startswith("/"):
         text_lower = message.text.lower().strip()
         for item in bot_cache["triggers"]:
-            if any(kw in text_lower for kw in item["keywords"]):
+            hit = next((kw for kw in item["keywords"] if kw in text_lower), None)
+            if hit:
+                matched_kw = hit
                 for msg_text in item["messages"]:
                     await message.reply(msg_text, parse_mode=enums.ParseMode.HTML)
-                return
+                break
 
     try:
-        for adm_id in get_all_admin_ids():
-            try:
-                fwd = await message.forward(adm_id)
-                message_memory[fwd.id] = user_id
-            except Exception:
-                pass
+        if matched_kw:
+            await forward_message_to_admins(client, message, user_id, matched_kw=matched_kw)
+        else:
+            for adm_id in get_all_admin_ids(client):
+                try:
+                    fwd = await message.forward(adm_id)
+                    message_memory[fwd.id] = user_id
+                except Exception:
+                    try:
+                        copied = await message.copy(adm_id)
+                        message_memory[copied.id] = user_id
+                    except Exception:
+                        pass
 
         current_time = time.time()
         if current_time - user_cooldowns.get(user_id, 0) >= FIXED_COOLDOWN:
@@ -1321,6 +1605,68 @@ async def reply_to_user(client: Client, message: Message):
             f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Error Sending to User</i></b>\n\n<code>{safe_err}</code></blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
+
+
+# ==================== MULTI-BOT CLONING ENGINE ====================
+async def start_single_clone(bot_token: str) -> tuple[bool, dict, str]:
+    clean_token = (bot_token or "").strip()
+    if not clean_token or ":" not in clean_token:
+        return False, {}, "Invalid bot token format"
+
+    if clean_token in active_clone_clients:
+        existing = active_clone_clients[clean_token]
+        me = getattr(existing, "me", None)
+        if me:
+            return True, {
+                "bot_id": me.id,
+                "bot_username": f"@{me.username}" if me.username else "No Username",
+                "bot_name": me.first_name or "Clone Bot"
+            }, "Already Running"
+
+    session_tag = f"clone_{clean_token.split(':', 1)[0]}"
+    clone_client = Client(
+        name=session_tag,
+        api_id=API_ID,
+        api_hash=API_HASH,
+        bot_token=clean_token,
+        plugins=dict(root="Plugins"),
+        in_memory=True,
+        workers=50,
+        sleep_threshold=15
+    )
+
+    try:
+        await clone_client.start()
+        me = await clone_client.get_me()
+        active_clone_clients[clean_token] = clone_client
+
+        for item in bot_cache.get("clones", []):
+            if item.get("bot_token") == clean_token and item.get("owner_id"):
+                clone_owners_by_bot_id[me.id] = int(item["owner_id"])
+                break
+
+        return True, {
+            "bot_id": me.id,
+            "bot_username": f"@{me.username}" if me.username else "No Username",
+            "bot_name": me.first_name or "Clone Bot"
+        }, "Started"
+    except Exception as e:
+        try:
+            await clone_client.stop()
+        except Exception:
+            pass
+        return False, {}, str(e)
+
+
+async def stop_single_clone(bot_token: str):
+    client_obj = active_clone_clients.pop(bot_token, None)
+    if client_obj:
+        try:
+            await client_obj.stop()
+        except Exception:
+            pass
+
+
 async def auto_start_saved_clones():
     await asyncio.sleep(2)
     if not bot_cache.get("mongo_ready") and MONGO_URI:
@@ -1328,7 +1674,8 @@ async def auto_start_saved_clones():
     saved_clones = list(bot_cache.get("clones", []))
     for item in saved_clones:
         token = (item.get("bot_token") or "").strip()
+        if item.get("bot_id") and item.get("owner_id"):
+            clone_owners_by_bot_id[int(item["bot_id"])] = int(item["owner_id"])
         if token and token not in active_clone_clients:
             await start_single_clone(token)
             await asyncio.sleep(0.5)
-            
