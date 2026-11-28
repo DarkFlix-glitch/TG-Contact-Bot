@@ -10,6 +10,26 @@ from config import ADMIN
 MONGO_URI = os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI") or ""
 MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", "tg_contact_bot")
 
+
+def _normalize_admins(raw_admin):
+    if isinstance(raw_admin, (list, tuple, set)):
+        out = []
+        for x in raw_admin:
+            try:
+                out.append(int(x))
+            except (ValueError, TypeError):
+                pass
+        return out
+    try:
+        return [int(raw_admin)]
+    except (ValueError, TypeError):
+        return []
+
+
+ADMIN_IDS = _normalize_admins(ADMIN)
+PRIMARY_ADMIN = ADMIN_IDS[0] if ADMIN_IDS else ADMIN
+admin_filter = filters.user(ADMIN_IDS) if ADMIN_IDS else filters.user(ADMIN)
+
 # RAM memory dictionaries
 user_cooldowns = {}
 message_memory = {}
@@ -110,7 +130,7 @@ def _sync_save_config():
 
 def _sync_register_user(uid: int):
     _, usr_col = get_collections()
-    if usr_col is None or not uid or uid == ADMIN:
+    if usr_col is None or not uid or uid in ADMIN_IDS:
         return
     usr_col.update_one(
         {"_id": uid},
@@ -135,7 +155,7 @@ async def persist_config():
 
 
 async def track_user_async(uid: int):
-    if not uid or uid == ADMIN:
+    if not uid or uid in ADMIN_IDS:
         return
     if uid in known_users_set:
         return
@@ -172,9 +192,20 @@ def back_keyboard():
     ])
 
 
-@Client.on_message(filters.command("sudo") & filters.user(ADMIN))
+@Client.on_message(filters.private & filters.command("start") & admin_filter)
+async def admin_start_cmd(client: Client, message: Message):
+    admin_states.pop(PRIMARY_ADMIN, None)
+    await message.reply(
+        "<blockquote>👑 <b><i>Admin Panel Ready</i></b>\n\n"
+        "🎛️ Sudo options ke liye <code>/sudo</code> bhejein.</blockquote>",
+        parse_mode=enums.ParseMode.HTML,
+        reply_markup=sudo_keyboard()
+    )
+
+
+@Client.on_message(filters.private & filters.command("sudo") & admin_filter)
 async def open_sudo_panel(client: Client, message: Message):
-    admin_states.pop(ADMIN, None)
+    admin_states.pop(PRIMARY_ADMIN, None)
     if not bot_cache["mongo_ready"]:
         await init_mongo_cache()
     db_status = "🟢 MongoDB Connected" if bot_cache["mongo_ready"] else "🟡 Memory Fallback (Check MONGO_URI)"
@@ -186,12 +217,12 @@ async def open_sudo_panel(client: Client, message: Message):
     await message.reply(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
 
 
-@Client.on_callback_query(filters.regex("^sudo_") & filters.user(ADMIN))
+@Client.on_callback_query(filters.regex("^sudo_") & admin_filter)
 async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
     data = query.data
 
     if data == "sudo_home":
-        admin_states.pop(ADMIN, None)
+        admin_states.pop(PRIMARY_ADMIN, None)
         text = (
             "<blockquote>👑 <b><i>ADVANCE SUDO CONTROL PANEL</i></b>\n\n"
             "✨ Apna action niche buttons se chunein:</blockquote>"
@@ -247,7 +278,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await handle_sudo_callbacks(client, query)
 
     elif data == "sudo_add_trigger":
-        admin_states[ADMIN] = {"step": "await_keywords"}
+        admin_states[PRIMARY_ADMIN] = {"step": "await_keywords"}
         guide = (
             "<blockquote>➕ <b><i>ADD NEW AUTO-REPLY TRIGGER</i></b>\n\n"
             "1️⃣ Pehle trigger keywords comma (<code>,</code>) se alag karke bhejein.\n"
@@ -258,7 +289,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.answer()
 
     elif data == "sudo_broadcast":
-        admin_states[ADMIN] = {"step": "await_broadcast"}
+        admin_states[PRIMARY_ADMIN] = {"step": "await_broadcast"}
         b_text = (
             "<blockquote>📢 <b><i>BROADCAST MESSAGE</i></b>\n\n"
             "✍️ Jo message sabhi users ko bhejna hai, woh abhi send ya forward karein.\n"
@@ -290,14 +321,14 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await handle_sudo_callbacks(client, query)
 
     elif data == "sudo_close":
-        admin_states.pop(ADMIN, None)
+        admin_states.pop(PRIMARY_ADMIN, None)
         await query.message.edit_text("<blockquote>🔒 <b><i>Sudo Panel Closed.</i></b></blockquote>", parse_mode=enums.ParseMode.HTML)
         await query.answer()
 
 
-@Client.on_message(filters.command("cancel") & filters.user(ADMIN))
+@Client.on_message(filters.command("cancel") & admin_filter)
 async def cancel_admin_state(client: Client, message: Message):
-    if admin_states.pop(ADMIN, None):
+    if admin_states.pop(PRIMARY_ADMIN, None):
         await message.reply(
             "<blockquote>🛑 <b><i>Action Cancelled.</i></b></blockquote>",
             parse_mode=enums.ParseMode.HTML,
@@ -305,9 +336,9 @@ async def cancel_admin_state(client: Client, message: Message):
         )
 
 
-@Client.on_message(filters.private & filters.user(ADMIN) & ~filters.reply)
+@Client.on_message(filters.private & admin_filter & ~filters.reply)
 async def handle_admin_wizard_inputs(client: Client, message: Message):
-    state = admin_states.get(ADMIN)
+    state = admin_states.get(PRIMARY_ADMIN)
     if not state:
         return
 
@@ -317,7 +348,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         kws = [k.strip().lower() for k in message.text.split(",") if k.strip()]
         if not kws:
             return await message.reply("⚠️ Kam se kam ek valid keyword bhejein.")
-        admin_states[ADMIN] = {"step": "await_messages", "keywords": kws}
+        admin_states[PRIMARY_ADMIN] = {"step": "await_messages", "keywords": kws}
         await message.reply(
             "<blockquote>✍️ <b><i>Ab Auto-Reply Messages Bhejein</i></b>\n\n"
             "• Ek hi message bhejna ho toh seedha likh dein.\n"
@@ -341,7 +372,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             "messages": formatted_msgs
         })
         await persist_config()
-        admin_states.pop(ADMIN, None)
+        admin_states.pop(PRIMARY_ADMIN, None)
         await message.reply(
             f"<blockquote>✅ <b><i>Trigger Saved to MongoDB!</i></b>\n\n"
             f"🔑 Keywords: <code>{', '.join(kws)}</code>\n"
@@ -351,7 +382,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         )
 
     elif step == "await_broadcast":
-        admin_states.pop(ADMIN, None)
+        admin_states.pop(PRIMARY_ADMIN, None)
         users = list(known_users_set)
         if not users:
             return await message.reply("⚠️ Abhi broadcast ke liye koi user saved nahi hai.")
@@ -386,17 +417,34 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         )
 
 
-@Client.on_message(filters.private & ~filters.user(ADMIN) & ~filters.command("start"))
+@Client.on_message(filters.private & ~admin_filter & ~filters.command(["sudo", "cancel"]))
 async def forward_to_admin(client: Client, message: Message):
     if not bot_cache["mongo_ready"]:
         await init_mongo_cache()
 
     user_id = message.from_user.id
+    user_name = message.from_user.first_name or "User"
+    username = f"@{message.from_user.username}" if message.from_user.username else "No Username"
     # Non-blocking background user registration so message speed stays fast
     asyncio.create_task(track_user_async(user_id))
 
+    # User /start bheje toh admin ko start notification bhejein
+    if message.text and message.text.strip().startswith("/start"):
+        try:
+            start_alert = await client.send_message(
+                PRIMARY_ADMIN,
+                f"<blockquote>🚀 <b><i>User Started Bot</i></b>\n\n"
+                f"👤 Name: <b>{user_name}</b>\n"
+                f"🔗 Username: <code>{username}</code>\n"
+                f"🆔 User ID: <code>{user_id}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+            message_memory[start_alert.id] = user_id
+        except Exception as e:
+            print(f"[START ALERT ERROR] user={user_id}: {e}")
+
     # Check cached triggers first (zero DB hit per incoming message)
-    if message.text:
+    if message.text and not message.text.startswith("/"):
         text_lower = message.text.lower().strip()
         for item in bot_cache["triggers"]:
             if any(kw in text_lower for kw in item["keywords"]):
@@ -406,7 +454,7 @@ async def forward_to_admin(client: Client, message: Message):
                 return
 
     try:
-        fwd = await message.forward(ADMIN)
+        fwd = await message.forward(PRIMARY_ADMIN)
         message_memory[fwd.id] = user_id
         current_time = time.time()
         cooldown_sec = bot_cache.get("cooldown", DEFAULT_COOLDOWN)
@@ -430,7 +478,7 @@ async def forward_to_admin(client: Client, message: Message):
         await message.reply(f"❌ **Error:** Message could not be sent.\n`{e}`")
 
 
-@Client.on_message(filters.private & filters.user(ADMIN) & filters.reply)
+@Client.on_message(filters.private & admin_filter & filters.reply)
 async def reply_to_user(client: Client, message: Message):
     replied_msg = message.reply_to_message
     user_id = message_memory.get(replied_msg.id)
@@ -442,3 +490,4 @@ async def reply_to_user(client: Client, message: Message):
         await message.copy(user_id)
     except Exception as e:
         await message.reply(f"⚠️ **Error sending to user:**\n`{e}`")
+
