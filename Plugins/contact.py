@@ -45,11 +45,18 @@ admin_states = {}
 known_users_set = set()
 MAX_MEMORY_LIMIT = 200
 
+DEFAULT_WELCOME_PHOTO = (
+    "https://tlnk.top/file/AgACAgUAAxkBAAEN0AJrClcPtZtABzgoQ42NMwuv6Vs0uQACCRVrG9j6UFSGNLoUnFUtegEAAwIAA3kAAz0E"
+    "?name=photo.jpg&type=image%2Fjpeg"
+)
+
 DEFAULT_WELCOME_MSG = (
-    f"<blockquote>🎬 <b><i>Welcome to {BRAND_NAME} Official Desk</i></b> ✨\n\n"
-    "👋 Hello <b>{name}</b>!\n"
-    "💬 Apna message, query ya order detail yahan bhejein—hamari team jald hi reply karegi.\n\n"
-    f"📺 Main Channel: <code>{MAIN_CHANNEL}</code></blockquote>"
+    f"<blockquote>🎬 <b><i>WELCOME TO {BRAND_NAME} OFFICIAL DESK</i></b> ✨\n\n"
+    "👋 <b>Hello {name}!</b> (<code>{username}</code>)\n"
+    f"💎 <i>Aapka swagat hai {BRAND_NAME} ke Official Support Desk par.</i>\n"
+    "💬 Apna message, query ya order detail yahan bhejein—team jald reply karegi.\n\n"
+    f"🆔 <b>Your ID:</b> <code>{id}</code>\n"
+    f"📺 <b>Main Channel:</b> <code>{MAIN_CHANNEL}</code></blockquote>"
 )
 
 DEFAULT_WELCOME_BUTTONS = [
@@ -78,6 +85,7 @@ bot_cache = {
     "triggers": [dict(t) for t in DEFAULT_TRIGGERS],
     "extra_admins": [],
     "welcome_msg": DEFAULT_WELCOME_MSG,
+    "welcome_photo": DEFAULT_WELCOME_PHOTO,
     "welcome_buttons": [list(row) for row in DEFAULT_WELCOME_BUTTONS],
     "fsub_enabled": False,
     "fsub_channels": [],  # list of {"chat_id": int|str, "title": str, "invite_link": str}
@@ -210,6 +218,7 @@ def _sync_load_from_mongo():
             "triggers": DEFAULT_TRIGGERS,
             "extra_admins": [],
             "welcome_msg": DEFAULT_WELCOME_MSG,
+            "welcome_photo": DEFAULT_WELCOME_PHOTO,
             "welcome_buttons": DEFAULT_WELCOME_BUTTONS,
             "fsub_enabled": False,
             "fsub_channels": []
@@ -220,6 +229,7 @@ def _sync_load_from_mongo():
     bot_cache["triggers"] = doc.get("triggers") or [dict(t) for t in DEFAULT_TRIGGERS]
     bot_cache["extra_admins"] = [int(x) for x in doc.get("extra_admins", []) if str(x).isdigit()]
     bot_cache["welcome_msg"] = doc.get("welcome_msg") or DEFAULT_WELCOME_MSG
+    bot_cache["welcome_photo"] = doc.get("welcome_photo") if "welcome_photo" in doc else DEFAULT_WELCOME_PHOTO
     bot_cache["welcome_buttons"] = doc.get("welcome_buttons") if "welcome_buttons" in doc else [list(r) for r in DEFAULT_WELCOME_BUTTONS]
     bot_cache["fsub_enabled"] = bool(doc.get("fsub_enabled", False))
     bot_cache["fsub_channels"] = doc.get("fsub_channels", [])
@@ -243,6 +253,7 @@ def _sync_save_config():
                 "triggers": bot_cache["triggers"],
                 "extra_admins": bot_cache["extra_admins"],
                 "welcome_msg": bot_cache["welcome_msg"],
+                "welcome_photo": bot_cache.get("welcome_photo", DEFAULT_WELCOME_PHOTO),
                 "welcome_buttons": bot_cache["welcome_buttons"],
                 "fsub_enabled": bot_cache["fsub_enabled"],
                 "fsub_channels": bot_cache["fsub_channels"]
@@ -294,12 +305,6 @@ async def track_user_async(uid: int):
 
 # ==================== BUTTON PARSER & BUILDER HELPERS ====================
 def parse_buttons_text(raw_text: str) -> list[list[dict]]:
-    """
-    Format per line:
-      Button Text - https://t.me/link
-    Same row multiple buttons separated by | :
-      Btn 1 - https://a.com | Btn 2 - https://b.com
-    """
     rows = []
     for line in (raw_text or "").splitlines():
         line = line.strip()
@@ -362,7 +367,6 @@ async def check_user_fsub(client: Client, user_id: int) -> list[dict]:
         except UserNotParticipant:
             missing.append(ch)
         except Exception:
-            # Agar bot channel mein admin nahi ya error aaye toh skip taaki user block na ho
             continue
     return missing
 
@@ -378,7 +382,7 @@ def build_fsub_keyboard(missing_channels: list[dict]) -> InlineKeyboardMarkup:
 
 
 async def send_welcome_to_user(client: Client, target_msg: Message, user):
-    first_name = user.first_name or "Friend"
+    first_name = re.sub(r"[<>]", "", user.first_name or "Friend")
     uname = f"@{user.username}" if user.username else "No Username"
     tpl = bot_cache.get("welcome_msg") or DEFAULT_WELCOME_MSG
     try:
@@ -393,6 +397,21 @@ async def send_welcome_to_user(client: Client, target_msg: Message, user):
         rendered = tpl
 
     markup = build_markup_from_rows(bot_cache.get("welcome_buttons", []))
+    photo_ref = bot_cache.get("welcome_photo") or ""
+
+    if photo_ref:
+        try:
+            await client.send_photo(
+                chat_id=target_msg.chat.id,
+                photo=photo_ref,
+                caption=rendered,
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=markup
+            )
+            return
+        except Exception:
+            pass
+
     await target_msg.reply(
         rendered,
         parse_mode=enums.ParseMode.HTML,
@@ -449,6 +468,7 @@ async def admin_start_cmd(client: Client, message: Message):
     admin_states.pop(uid, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
         await init_mongo_cache()
+    await send_welcome_to_user(client, message, message.from_user)
     ms = int((time.perf_counter() - t0) * 1000)
     await message.reply(
         f"<blockquote>👑 <b><i>{BRAND_NAME} Admin Panel Active</i></b>\n"
@@ -495,17 +515,25 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.message.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
         await query.answer()
 
-    # ---------- WELCOME MESSAGE EDITOR ----------
+    # ---------- WELCOME MESSAGE & BANNER EDITOR ----------
     elif data == "sudo_welcome_menu":
         cur_w = bot_cache.get("welcome_msg") or DEFAULT_WELCOME_MSG
+        has_photo = "✅ Set" if bot_cache.get("welcome_photo") else "❌ None (Text Only)"
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✏️ Edit Welcome Text", callback_data="sudo_welcome_edit")],
-            [InlineKeyboardButton("♻️ Reset Default Welcome", callback_data="sudo_welcome_reset")],
+            [
+                InlineKeyboardButton("✏️ Edit Welcome Text", callback_data="sudo_welcome_edit"),
+                InlineKeyboardButton("🖼️ Set / Change Banner", callback_data="sudo_welcome_photo")
+            ],
+            [
+                InlineKeyboardButton("🚫 Remove Banner", callback_data="sudo_welcome_photo_rm"),
+                InlineKeyboardButton("♻️ Reset Default", callback_data="sudo_welcome_reset")
+            ],
             [InlineKeyboardButton("🔙 Back to DarkFlix Sudo", callback_data="sudo_home")]
         ])
         await query.message.edit_text(
-            f"<blockquote>👋 <b><i>{BRAND_NAME} • WELCOME MESSAGE</i></b>\n\n"
-            f"<b>Current Preview:</b>\n{cur_w}\n\n"
+            f"<blockquote>👋 <b><i>{BRAND_NAME} • WELCOME MESSAGE &amp; BANNER</i></b>\n"
+            f"🖼️ Banner Status: <b>{has_photo}</b>\n\n"
+            f"<b>Current Text Preview:</b>\n{cur_w}\n\n"
             "💡 Variables: <code>{name}</code>, <code>{username}</code>, <code>{id}</code></blockquote>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=kb
@@ -526,10 +554,29 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         )
         await query.answer()
 
+    elif data == "sudo_welcome_photo":
+        admin_states[uid] = {"step": "await_welcome_photo"}
+        await query.message.edit_text(
+            f"<blockquote>🖼️ <b><i>{BRAND_NAME} • SEND NEW WELCOME BANNER</i></b>\n\n"
+            "✨ Nayi photo / banner image yahan send/forward karein (ya direct image URL bhejein).\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
+        await query.answer()
+
+    elif data == "sudo_welcome_photo_rm":
+        bot_cache["welcome_photo"] = ""
+        await persist_config()
+        await query.answer("Welcome banner hata diya gaya (Text mode active)!", show_alert=True)
+        query.data = "sudo_welcome_menu"
+        await handle_sudo_callbacks(client, query)
+
     elif data == "sudo_welcome_reset":
         bot_cache["welcome_msg"] = DEFAULT_WELCOME_MSG
+        bot_cache["welcome_photo"] = DEFAULT_WELCOME_PHOTO
         await persist_config()
-        await query.answer("Welcome message default par reset ho gaya!", show_alert=True)
+        await query.answer("Welcome message & banner default par reset ho gaye!", show_alert=True)
         query.data = "sudo_welcome_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -910,6 +957,29 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             reply_markup=sudo_keyboard()
         )
 
+    # 2b. EDIT WELCOME BANNER PHOTO
+    elif step == "await_welcome_photo":
+        photo_val = ""
+        if message.photo:
+            photo_val = message.photo.file_id
+        elif message.text and message.text.strip().startswith(("http://", "https://")):
+            photo_val = message.text.strip()
+        else:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Photo Ya Image URL Bhejein</i></b></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+
+        bot_cache["welcome_photo"] = photo_val
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>🖼️ <b><i>{BRAND_NAME} • Welcome Banner Updated!</i></b>\n\n"
+            "✨ Ab har <code>/start</code> par aapka naya banner aur welcome text dikhega.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
     # 3. CREATE WELCOME BUTTONS
     elif step == "await_welcome_buttons" and message.text:
         parsed_rows = parse_buttons_text(message.text)
@@ -1208,7 +1278,6 @@ async def forward_to_admin(client: Client, message: Message):
     username = f"@{message.from_user.username}" if message.from_user.username else "No Username"
     asyncio.create_task(track_user_async(user_id))
 
-    # FSub Check
     missing_fsub = await check_user_fsub(client, user_id)
     if missing_fsub:
         await message.reply(
@@ -1219,7 +1288,6 @@ async def forward_to_admin(client: Client, message: Message):
         )
         return
 
-    # User /start -> Send Custom Welcome + Notify Admin(s)
     if message.text and message.text.strip().startswith("/start"):
         await send_welcome_to_user(client, message, message.from_user)
         for adm_id in get_all_admin_ids():
@@ -1238,7 +1306,6 @@ async def forward_to_admin(client: Client, message: Message):
                 pass
         return
 
-    # Keyword Auto-Triggers
     if message.text and not message.text.startswith("/"):
         text_lower = message.text.lower().strip()
         for item in bot_cache["triggers"]:
@@ -1247,7 +1314,6 @@ async def forward_to_admin(client: Client, message: Message):
                     await message.reply(msg_text, parse_mode=enums.ParseMode.HTML)
                 return
 
-    # Forward message to all Admins
     try:
         for adm_id in get_all_admin_ids():
             try:
