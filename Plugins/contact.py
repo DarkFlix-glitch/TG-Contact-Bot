@@ -13,7 +13,7 @@ from config import ADMIN
 BRAND_NAME = "DarkFlix"
 MAIN_CHANNEL = "@allhty4ku"
 MAIN_CHANNEL_URL = "https://t.me/allhty4ku"
-FIXED_COOLDOWN = 30  # Fixed 30 seconds — never increases or decreases
+FIXED_COOLDOWN = 5  # Fixed 5 seconds cooldown
 
 MONGO_URI = os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI") or ""
 MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", "darkflix_contact_bot")
@@ -89,8 +89,7 @@ bot_cache = {
     "welcome_buttons": [list(row) for row in DEFAULT_WELCOME_BUTTONS],
     "fsub_enabled": False,
     "fsub_channels": [],
-    "mongo_ready": False,
-    "last_ping_ms": 0
+    "mongo_ready": False
 }
 
 
@@ -115,7 +114,7 @@ _config_col = None
 _users_col = None
 
 
-# ==================== DB URI AUTO-FIX & FAST PING ====================
+# ==================== DB URI AUTO-FIX & CONNECTION CHECK ====================
 def _auto_fix_mongo_uri(raw_uri: str) -> tuple[str, list[str]]:
     fixes = []
     cleaned = (raw_uri or "").strip()
@@ -154,8 +153,7 @@ def _auto_fix_mongo_uri(raw_uri: str) -> tuple[str, list[str]]:
     return uri, fixes
 
 
-def _test_mongo_connection_sync(uri: str) -> tuple[bool, str, int]:
-    start_t = time.perf_counter()
+def _test_mongo_connection_sync(uri: str) -> tuple[bool, str]:
     client = MongoClient(
         uri,
         serverSelectionTimeoutMS=2200,
@@ -164,11 +162,9 @@ def _test_mongo_connection_sync(uri: str) -> tuple[bool, str, int]:
     )
     try:
         client.admin.command("ping")
-        ms = int((time.perf_counter() - start_t) * 1000)
-        return True, "OK", ms
+        return True, "OK"
     except Exception as e:
-        ms = int((time.perf_counter() - start_t) * 1000)
-        return False, str(e), ms
+        return False, str(e)
     finally:
         try:
             client.close()
@@ -442,7 +438,7 @@ def sudo_keyboard():
         ],
         [
             InlineKeyboardButton("📊 DarkFlix Stats", callback_data="sudo_stats"),
-            InlineKeyboardButton("⏱️ Cooldown: 30s 🔒", callback_data="sudo_cooldown")
+            InlineKeyboardButton(f"⏱️ Cooldown: {FIXED_COOLDOWN}s 🔒", callback_data="sudo_cooldown")
         ],
         [
             InlineKeyboardButton("🗄️ Set DB", callback_data="sudo_set_db"),
@@ -486,35 +482,31 @@ async def strict_start_cmd(client: Client, message: Message):
 
 @Client.on_message(filters.private & filters.command("sudo") & dynamic_admin_filter)
 async def strict_sudo_cmd(client: Client, message: Message):
-    t0 = time.perf_counter()
     uid = message.from_user.id
     admin_states.pop(uid, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
         await init_mongo_cache()
     db_status = "🟢 Connected" if bot_cache["mongo_ready"] else "🟡 Memory (Set DB)"
-    ms = int((time.perf_counter() - t0) * 1000)
     text = (
         f"<blockquote>👑 <b><i>{BRAND_NAME} MASTER SUDO PANEL</i></b>\n"
         f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n"
         f"🗄️ DB: <b>{db_status}</b> • 👮 Admins: <b>{len(get_all_admin_ids())}</b>\n"
-        f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b> • ⚡ <b>{ms} ms</b></blockquote>"
+        f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b> (Locked)</blockquote>"
     )
     await message.reply(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
 
 
 @Client.on_callback_query(filters.regex("^sudo_") & dynamic_admin_filter)
 async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
-    t0 = time.perf_counter()
     uid = query.from_user.id
     data = query.data
 
     if data == "sudo_home":
         admin_states.pop(uid, None)
-        ms = int((time.perf_counter() - t0) * 1000)
         text = (
             f"<blockquote>👑 <b><i>{BRAND_NAME} MASTER SUDO PANEL</i></b>\n"
             f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n"
-            f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b> • ⚡ <b>{ms} ms</b></blockquote>"
+            f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b> (Locked)</blockquote>"
         )
         await query.message.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
         await query.answer()
@@ -758,8 +750,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
 
     elif data == "sudo_sync":
         await init_mongo_cache()
-        ms = int((time.perf_counter() - t0) * 1000)
-        await query.answer(f"{BRAND_NAME} DB Synced in {ms} ms!", show_alert=True)
+        await query.answer(f"{BRAND_NAME} DB Synced!", show_alert=True)
         query.data = "sudo_stats"
         await handle_sudo_callbacks(client, query)
 
@@ -828,7 +819,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
 
     elif data == "sudo_stats":
         db_label = "Connected ✅" if bot_cache["mongo_ready"] else "Not Connected ⚠️"
-        ms = int((time.perf_counter() - t0) * 1000)
         stats_text = (
             f"<blockquote>📊 <b><i>{BRAND_NAME} LIVE STATISTICS</i></b>\n"
             f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n\n"
@@ -837,8 +827,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
             f"👮 Total Admins: <b>{len(get_all_admin_ids())}</b>\n"
             f"🔒 FSub Status: <b>{'ON 🟢' if bot_cache.get('fsub_enabled') else 'OFF 🔴'}</b> ({len(bot_cache.get('fsub_channels', []))} ch)\n"
             f"⚡ Active Triggers: <b>{len(bot_cache['triggers'])}</b>\n"
-            f"⏱️ Cooldown Time: <b>{FIXED_COOLDOWN}s</b> (Fixed)\n"
-            f"🚀 Panel Speed: <b>{ms} ms</b></blockquote>"
+            f"⏱️ Cooldown Time: <b>{FIXED_COOLDOWN}s</b> (Fixed)</blockquote>"
         )
         await query.message.edit_text(stats_text, parse_mode=enums.ParseMode.HTML, reply_markup=back_keyboard())
         await query.answer()
@@ -881,21 +870,18 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
     step = state.get("step")
 
     if step == "await_db_uri" and message.text:
-        t0 = time.perf_counter()
         raw_input = message.text.strip()
         admin_states.pop(uid, None)
         asyncio.create_task(message.delete())
 
         checking_msg = await message.reply(
             f"<blockquote>🔍 <b><i>{BRAND_NAME} • DB URL Check Ho Raha Hai...</i></b>\n\n"
-            "⚡ Fast ping &amp; format auto-fix chal raha hai...</blockquote>",
+            "✨ Format check &amp; connection verify ho raha hai...</blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
 
         fixed_uri, fixes = _auto_fix_mongo_uri(raw_input)
-        ok, err_detail, ping_ms = await asyncio.to_thread(_test_mongo_connection_sync, fixed_uri)
-        total_ms = int((time.perf_counter() - t0) * 1000)
-        bot_cache["last_ping_ms"] = ping_ms
+        ok, err_detail = await asyncio.to_thread(_test_mongo_connection_sync, fixed_uri)
 
         if ok:
             MONGO_URI = fixed_uri
@@ -917,8 +903,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             )
             await checking_msg.edit_text(
                 f"<blockquote>💖 <b><i>{BRAND_NAME} • DB Bilkul Sahi &amp; Connected Hai!</i></b>\n\n"
-                f"🌸 Aapka database live sync ke saath ready hai!\n"
-                f"⚡ Ping: <b>{ping_ms} ms</b> • Total: <b>{total_ms} ms</b>{fix_line}</blockquote>",
+                f"🌸 Aapka database live sync ke saath ready hai!{fix_line}</blockquote>",
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=sudo_keyboard()
             )
@@ -931,8 +916,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             short_err = re.sub(r"[<>]", "", str(err_detail).splitlines()[0])[:140]
             await checking_msg.edit_text(
                 f"<blockquote>💔 <b><i>{BRAND_NAME} • DB URL Sahi Nahi Hai!</i></b>\n\n"
-                f"⚠️ Connection fail ho gaya—URL, password, ya Atlas Network Access (<code>0.0.0.0/0</code>) check karein.\n"
-                f"⏱️ Check Time: <b>{total_ms} ms</b>{fix_line}\n"
+                f"⚠️ Connection fail ho gaya—URL, password, ya Atlas Network Access (<code>0.0.0.0/0</code>) check karein.{fix_line}\n"
                 f"🧾 <b>Wajah:</b> <code>{short_err}</code></blockquote>",
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=sudo_keyboard()
@@ -1172,7 +1156,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         )
 
     elif step == "await_broadcast_buttons" and message.text:
-        t0 = time.perf_counter()
         raw_btn = message.text.strip()
         markup = None if raw_btn.lower() == "skip" else build_markup_from_rows(parse_buttons_text(raw_btn))
         src_chat = state["chat_id"]
@@ -1222,12 +1205,10 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             except Exception:
                 failed_count += 1
 
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
         await status_msg.edit_text(
             f"<blockquote>📢 <b><i>{BRAND_NAME} • Broadcast Complete!</i></b>\n\n"
             f"✅ Delivered: <b>{sent_count}</b>\n"
-            f"⚠️ Failed/Blocked: <b>{failed_count}</b>\n"
-            f"⚡ Time: <b>{elapsed_ms} ms</b></blockquote>",
+            f"⚠️ Failed/Blocked: <b>{failed_count}</b></blockquote>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=sudo_keyboard()
         )
@@ -1252,7 +1233,6 @@ async def verify_user_fsub_cb(client: Client, query: CallbackQuery):
 # ==================== STRICT USER MESSAGES, FSUB & TRIGGERS ====================
 @Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel"]))
 async def strict_user_message_handler(client: Client, message: Message):
-    t0 = time.perf_counter()
     if not bot_cache["mongo_ready"] and MONGO_URI:
         asyncio.create_task(init_mongo_cache())
 
@@ -1288,10 +1268,9 @@ async def strict_user_message_handler(client: Client, message: Message):
 
         current_time = time.time()
         if current_time - user_cooldowns.get(user_id, 0) >= FIXED_COOLDOWN:
-            ms = int((time.perf_counter() - t0) * 1000)
             await message.reply(
                 f"<blockquote>✨ <b><i>{BRAND_NAME} • Owner Will Reply Soon</i></b>.. 💎\n"
-                f"📺 <code>{MAIN_CHANNEL}</code> • ⚡ <b>{ms} ms</b></blockquote>",
+                f"📺 <code>{MAIN_CHANNEL}</code></blockquote>",
                 parse_mode=enums.ParseMode.HTML
             )
             user_cooldowns[user_id] = current_time
@@ -1313,7 +1292,6 @@ async def strict_user_message_handler(client: Client, message: Message):
 
 @Client.on_message(filters.private & dynamic_admin_filter & filters.reply)
 async def reply_to_user(client: Client, message: Message):
-    t0 = time.perf_counter()
     replied_msg = message.reply_to_message
     if not replied_msg:
         return await message.reply(
@@ -1333,9 +1311,8 @@ async def reply_to_user(client: Client, message: Message):
 
     try:
         await message.copy(user_id)
-        ms = int((time.perf_counter() - t0) * 1000)
         await message.reply(
-            f"<blockquote>✅ <b><i>{BRAND_NAME} • Delivered in {ms} ms</i></b></blockquote>",
+            f"<blockquote>✅ <b><i>{BRAND_NAME} • Delivered</i></b></blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
     except Exception as e:
