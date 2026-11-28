@@ -88,7 +88,7 @@ bot_cache = {
     "welcome_photo": DEFAULT_WELCOME_PHOTO,
     "welcome_buttons": [list(row) for row in DEFAULT_WELCOME_BUTTONS],
     "fsub_enabled": False,
-    "fsub_channels": [],  # list of {"chat_id": int|str, "title": str, "invite_link": str}
+    "fsub_channels": [],
     "mongo_ready": False,
     "last_ping_ms": 0
 }
@@ -460,28 +460,32 @@ def back_keyboard():
     ])
 
 
-# ==================== ADMIN COMMANDS & SUDO PANEL ====================
-@Client.on_message(filters.private & filters.command("start") & dynamic_admin_filter)
-async def admin_start_cmd(client: Client, message: Message):
-    t0 = time.perf_counter()
-    uid = message.from_user.id
-    admin_states.pop(uid, None)
+# ==================== STRICT COMMANDS & SUDO PANEL ====================
+@Client.on_message(filters.private & filters.command("start"))
+async def strict_start_cmd(client: Client, message: Message):
+    user = message.from_user
+    if not user:
+        return
+    admin_states.pop(user.id, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
-        await init_mongo_cache()
-    await send_welcome_to_user(client, message, message.from_user)
-    ms = int((time.perf_counter() - t0) * 1000)
-    await message.reply(
-        f"<blockquote>👑 <b><i>{BRAND_NAME} Admin Panel Active</i></b>\n"
-        f"📺 Main Channel: <code>{MAIN_CHANNEL}</code>\n"
-        f"⚡ Response Speed: <b>{ms} ms</b>\n\n"
-        "✨ Niche buttons se poora bot bina code chhede manage karein:</blockquote>",
-        parse_mode=enums.ParseMode.HTML,
-        reply_markup=sudo_keyboard()
-    )
+        asyncio.create_task(init_mongo_cache())
+    if not is_admin_user(user.id):
+        asyncio.create_task(track_user_async(user.id))
+        missing_fsub = await check_user_fsub(client, user.id)
+        if missing_fsub:
+            safe_name = re.sub(r"[<>]", "", user.first_name or "User")
+            await message.reply(
+                f"<blockquote>🔒 <b><i>{BRAND_NAME} • Channel Join Required</i></b>\n\n"
+                f"👋 Hello <b>{safe_name}</b>, bot use karne ke liye pehle hamare official channel(s) join karein aur niche <b>Verify</b> dabayein:</blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=build_fsub_keyboard(missing_fsub)
+            )
+            return
+    await send_welcome_to_user(client, message, user)
 
 
 @Client.on_message(filters.private & filters.command("sudo") & dynamic_admin_filter)
-async def open_sudo_panel(client: Client, message: Message):
+async def strict_sudo_cmd(client: Client, message: Message):
     t0 = time.perf_counter()
     uid = message.from_user.id
     admin_states.pop(uid, None)
@@ -515,7 +519,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.message.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
         await query.answer()
 
-    # ---------- WELCOME MESSAGE & BANNER EDITOR ----------
     elif data == "sudo_welcome_menu":
         cur_w = bot_cache.get("welcome_msg") or DEFAULT_WELCOME_MSG
         has_photo = "✅ Set" if bot_cache.get("welcome_photo") else "❌ None (Text Only)"
@@ -580,7 +583,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         query.data = "sudo_welcome_menu"
         await handle_sudo_callbacks(client, query)
 
-    # ---------- WELCOME BUTTONS MANAGER ----------
     elif data == "sudo_wbtn_menu":
         rows = bot_cache.get("welcome_buttons", [])
         lines = [f"<blockquote>🔘 <b><i>{BRAND_NAME} • WELCOME BUTTONS</i></b>\n"]
@@ -621,7 +623,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         query.data = "sudo_wbtn_menu"
         await handle_sudo_callbacks(client, query)
 
-    # ---------- POST MAKER + BUTTONS ----------
     elif data == "sudo_post_maker":
         admin_states[uid] = {"step": "await_post_content"}
         await query.message.edit_text(
@@ -633,7 +634,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         )
         await query.answer()
 
-    # ---------- FORCE SUBSCRIBE (FSUB) MANAGER ----------
     elif data == "sudo_fsub_menu":
         enabled = bot_cache.get("fsub_enabled", False)
         chs = bot_cache.get("fsub_channels", [])
@@ -698,7 +698,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         query.data = "sudo_fsub_menu"
         await handle_sudo_callbacks(client, query)
 
-    # ---------- MANAGE ADMINS ----------
     elif data == "sudo_admins_menu":
         extra = bot_cache.get("extra_admins", [])
         lines = [
@@ -746,7 +745,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         query.data = "sudo_admins_menu"
         await handle_sudo_callbacks(client, query)
 
-    # ---------- SET DB ----------
     elif data == "sudo_set_db":
         admin_states[uid] = {"step": "await_db_uri"}
         await query.message.edit_text(
@@ -765,7 +763,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         query.data = "sudo_stats"
         await handle_sudo_callbacks(client, query)
 
-    # ---------- AUTO-REPLY TRIGGERS ----------
     elif data == "sudo_triggers":
         triggers = bot_cache["triggers"]
         if not triggers:
@@ -818,7 +815,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.message.edit_text(guide, parse_mode=enums.ParseMode.HTML, reply_markup=back_keyboard())
         await query.answer()
 
-    # ---------- BROADCAST ----------
     elif data == "sudo_broadcast":
         admin_states[uid] = {"step": "await_broadcast_msg"}
         b_text = (
@@ -830,7 +826,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.message.edit_text(b_text, parse_mode=enums.ParseMode.HTML, reply_markup=back_keyboard())
         await query.answer()
 
-    # ---------- STATS & COOLDOWN ----------
     elif data == "sudo_stats":
         db_label = "Connected ✅" if bot_cache["mongo_ready"] else "Not Connected ⚠️"
         ms = int((time.perf_counter() - t0) * 1000)
@@ -885,7 +880,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
 
     step = state.get("step")
 
-    # 1. SET DB URI
     if step == "await_db_uri" and message.text:
         t0 = time.perf_counter()
         raw_input = message.text.strip()
@@ -944,7 +938,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
                 reply_markup=sudo_keyboard()
             )
 
-    # 2. EDIT WELCOME TEXT
     elif step == "await_welcome_text" and message.text:
         raw_html = message.text.html or message.text
         bot_cache["welcome_msg"] = raw_html
@@ -952,12 +945,11 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         admin_states.pop(uid, None)
         await message.reply(
             f"<blockquote>💖 <b><i>{BRAND_NAME} • Welcome Message Updated!</i></b>\n\n"
-            "✨ Ab har naye user ko yahi pyara sa welcome message jayega.</blockquote>",
+            "✨ Ab har <code>/start</code> par yahi pyara sa welcome message jayega.</blockquote>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=sudo_keyboard()
         )
 
-    # 2b. EDIT WELCOME BANNER PHOTO
     elif step == "await_welcome_photo":
         photo_val = ""
         if message.photo:
@@ -980,7 +972,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             reply_markup=sudo_keyboard()
         )
 
-    # 3. CREATE WELCOME BUTTONS
     elif step == "await_welcome_buttons" and message.text:
         parsed_rows = parse_buttons_text(message.text)
         if not parsed_rows:
@@ -999,7 +990,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             reply_markup=sudo_keyboard()
         )
 
-    # 4. POST MAKER STEP 1 -> CONTENT
     elif step == "await_post_content":
         admin_states[uid] = {
             "step": "await_post_buttons",
@@ -1015,7 +1005,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             parse_mode=enums.ParseMode.HTML
         )
 
-    # 5. POST MAKER STEP 2 -> BUTTONS & OUTPUT READY POST
     elif step == "await_post_buttons" and message.text:
         parsed_rows = parse_buttons_text(message.text)
         markup = build_markup_from_rows(parsed_rows)
@@ -1042,7 +1031,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             reply_markup=sudo_keyboard()
         )
 
-    # 6. ADD FSUB CHANNEL
     elif step == "await_fsub_channel" and message.text:
         raw = message.text.strip()
         custom_link = ""
@@ -1090,7 +1078,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
                 parse_mode=enums.ParseMode.HTML
             )
 
-    # 7. ADD NEW ADMIN
     elif step == "await_new_admin_id":
         new_id = None
         if message.forward_from:
@@ -1125,7 +1112,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             reply_markup=sudo_keyboard()
         )
 
-    # 8. TRIGGER KEYWORDS
     elif step == "await_keywords" and message.text:
         kws = [k.strip().lower() for k in message.text.split(",") if k.strip()]
         if not kws:
@@ -1144,7 +1130,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             parse_mode=enums.ParseMode.HTML
         )
 
-    # 9. TRIGGER MESSAGES
     elif step == "await_messages" and message.text:
         raw_msgs = [m.strip() for m in message.text.split("||") if m.strip()]
         if not raw_msgs:
@@ -1172,7 +1157,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             reply_markup=sudo_keyboard()
         )
 
-    # 10. BROADCAST STEP 1 -> MESSAGE
     elif step == "await_broadcast_msg":
         admin_states[uid] = {
             "step": "await_broadcast_buttons",
@@ -1187,7 +1171,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             parse_mode=enums.ParseMode.HTML
         )
 
-    # 11. BROADCAST STEP 2 -> SEND WITH/WITHOUT BUTTONS
     elif step == "await_broadcast_buttons" and message.text:
         t0 = time.perf_counter()
         raw_btn = message.text.strip()
@@ -1266,44 +1249,25 @@ async def verify_user_fsub_cb(client: Client, query: CallbackQuery):
     await send_welcome_to_user(client, query.message, query.from_user)
 
 
-# ==================== USER MESSAGES, /START, FSUB & TRIGGERS ====================
-@Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["sudo", "cancel"]))
-async def forward_to_admin(client: Client, message: Message):
+# ==================== STRICT USER MESSAGES, FSUB & TRIGGERS ====================
+@Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel"]))
+async def strict_user_message_handler(client: Client, message: Message):
     t0 = time.perf_counter()
     if not bot_cache["mongo_ready"] and MONGO_URI:
         asyncio.create_task(init_mongo_cache())
 
     user_id = message.from_user.id
-    user_name = re.sub(r"[<>]", "", message.from_user.first_name or "User")
-    username = f"@{message.from_user.username}" if message.from_user.username else "No Username"
     asyncio.create_task(track_user_async(user_id))
 
     missing_fsub = await check_user_fsub(client, user_id)
     if missing_fsub:
+        safe_name = re.sub(r"[<>]", "", message.from_user.first_name or "User")
         await message.reply(
             f"<blockquote>🔒 <b><i>{BRAND_NAME} • Channel Join Required</i></b>\n\n"
-            f"👋 Hello <b>{user_name}</b>, bot use karne ke liye pehle hamare official channel(s) join karein aur niche <b>Verify</b> dabayein:</blockquote>",
+            f"👋 Hello <b>{safe_name}</b>, bot use karne ke liye pehle hamare official channel(s) join karein aur niche <b>Verify</b> dabayein:</blockquote>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=build_fsub_keyboard(missing_fsub)
         )
-        return
-
-    if message.text and message.text.strip().startswith("/start"):
-        await send_welcome_to_user(client, message, message.from_user)
-        for adm_id in get_all_admin_ids():
-            try:
-                start_alert = await client.send_message(
-                    adm_id,
-                    f"<blockquote>🚀 <b><i>{BRAND_NAME} • User Started Bot</i></b>\n"
-                    f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n\n"
-                    f"👤 Name: <b>{user_name}</b>\n"
-                    f"🔗 Username: <code>{username}</code>\n"
-                    f"🆔 User ID: <code>{user_id}</code></blockquote>",
-                    parse_mode=enums.ParseMode.HTML
-                )
-                message_memory[start_alert.id] = user_id
-            except Exception:
-                pass
         return
 
     if message.text and not message.text.startswith("/"):
