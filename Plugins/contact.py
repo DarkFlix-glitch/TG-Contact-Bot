@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import os
 import re
 import time
@@ -8,7 +9,7 @@ from pyrogram.errors import FloodWait, UserIsBlocked, InputUserDeactivated, User
 from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup
 from pyrogram.types import InlineKeyboardButton as _PyroButton
 from pymongo import MongoClient
-from config import ADMIN, API_ID, API_HASH
+from config import ADMIN
 
 # ==================== BUTTON COLORS (Bot API 9.4+) ====================
 # Telegram sirf 3 colors deta hai: "danger" (red), "success" (green), "primary" (blue).
@@ -17,7 +18,7 @@ from config import ADMIN, API_ID, API_HASH
 BUTTON_COLORS_ENABLED = True
 
 _DANGER_WORDS = ("delete", "remove", "clear", "stop", "turn off", "reset", "close", "🗑", "⏹")
-_SUCCESS_WORDS = ("start clone", "turn on", "verify", "add", "save", "set", "▶️")
+_SUCCESS_WORDS = ("turn on", "verify", "add", "save", "set", "▶️")
 
 
 def _auto_button_style(text: str, callback_data, url) -> str | None:
@@ -33,16 +34,30 @@ def _auto_button_style(text: str, callback_data, url) -> str | None:
     return None
 
 
+_BTN_SUPPORTS_STYLE = "style" in inspect.signature(_PyroButton.__init__).parameters
+_BTN_STYLE_ENUM = getattr(enums, "ButtonStyle", None)
+
+
+def _convert_style(style: str):
+    if _BTN_STYLE_ENUM is None:
+        return style
+    try:
+        return _BTN_STYLE_ENUM[style.upper()]
+    except Exception:
+        return style
+
+
 def InlineKeyboardButton(text, *args, style="auto", **kwargs):
     """Drop-in button: style="auto" (default) | "primary" | "success" | "danger" | None (transparent)."""
     if style == "auto":
         style = _auto_button_style(text, kwargs.get("callback_data"), kwargs.get("url"))
-    if BUTTON_COLORS_ENABLED and style:
+    if BUTTON_COLORS_ENABLED and _BTN_SUPPORTS_STYLE and style:
         try:
-            return _PyroButton(text, *args, style=style, **kwargs)
-        except TypeError:
-            pass  # library 'style' support nahi karti -> plain button
+            return _PyroButton(text, *args, style=_convert_style(style), **kwargs)
+        except Exception:
+            pass  # library color support nahi karti -> plain button
     return _PyroButton(text, *args, **kwargs)
+
 
 # ==================== DARKFLIX BRANDING & CONFIG ====================
 BRAND_NAME = "DarkFlix"
@@ -53,17 +68,6 @@ FIXED_COOLDOWN = 5  # Fixed 5 seconds cooldown
 MONGO_URI = os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI") or ""
 MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", "darkflix_contact_bot")
 DB_LOCAL_FILE = "db_uri.txt"
-
-# Plugins config (main bot ka config yaad rakhta hai, clones wahi use karte hain)
-PLUGINS_CFG = dict(root="Plugins")
-_clones_boot_done = False
-
-
-def _remember_plugins(client: Client):
-    global PLUGINS_CFG
-    cfg = getattr(client, "plugins", None)
-    if cfg:
-        PLUGINS_CFG = cfg
 
 
 def _normalize_admins(raw_admin):
@@ -84,13 +88,11 @@ def _normalize_admins(raw_admin):
 BASE_ADMIN_IDS = _normalize_admins(ADMIN)
 PRIMARY_ADMIN = BASE_ADMIN_IDS[0] if BASE_ADMIN_IDS else int(ADMIN)
 
-# Runtime memory dictionaries & clone registry
+# Runtime memory dictionaries
 user_cooldowns = {}
 message_memory = {}
 admin_states = {}
 known_users_set = set()
-active_clone_clients: dict[str, Client] = {}
-clone_owners_by_bot_id: dict[int, int] = {}
 MAX_MEMORY_LIMIT = 300
 
 DEFAULT_WELCOME_PHOTO = (
@@ -137,7 +139,6 @@ bot_cache = {
     "welcome_buttons": [list(row) for row in DEFAULT_WELCOME_BUTTONS],
     "fsub_enabled": False,
     "fsub_channels": [],
-    "clones": [],
     "log_channel": None,
     "mongo_ready": False
 }
@@ -148,20 +149,6 @@ def get_all_admin_ids(client: Client | None = None) -> list[int]:
     for uid in bot_cache.get("extra_admins", []):
         if uid not in merged:
             merged.append(uid)
-    if client is not None:
-        me = getattr(client, "me", None)
-        if me and me.id in clone_owners_by_bot_id:
-            owner_id = clone_owners_by_bot_id[me.id]
-            if owner_id and owner_id not in merged:
-                merged.append(owner_id)
-        else:
-            for item in bot_cache.get("clones", []):
-                tok = (item.get("bot_token") or "").strip()
-                if tok and active_clone_clients.get(tok) is client and item.get("owner_id"):
-                    oid = int(item["owner_id"])
-                    if oid not in merged:
-                        merged.append(oid)
-                    break
     return merged
 
 
@@ -188,15 +175,6 @@ def _user_link_html(user) -> str:
 
 
 def _bot_source_label(client: Client) -> str:
-    me = getattr(client, "me", None)
-    if me and me.id in clone_owners_by_bot_id:
-        uname = f"@{me.username}" if me.username else (me.first_name or "Clone")
-        return f"Clone ({uname} • Owner: <code>{clone_owners_by_bot_id[me.id]}</code>)"
-    for item in bot_cache.get("clones", []):
-        tok = (item.get("bot_token") or "").strip()
-        if tok and active_clone_clients.get(tok) is client:
-            uname = item.get("bot_username") or item.get("bot_name") or "Clone"
-            return f"Clone ({uname} • Owner: <code>{item.get('owner_id')}</code>)"
     return "Main Bot"
 
 
@@ -296,21 +274,42 @@ def _auto_fix_mongo_uri(raw_uri: str) -> tuple[str, list[str]]:
     return uri, fixes
 
 
-def _test_mongo_connection_sync(uri: str) -> tuple[bool, str]:
-    client = MongoClient(
+def _new_mongo_client(uri: str) -> MongoClient:
+    return MongoClient(
         uri,
-        serverSelectionTimeoutMS=2200,
-        connectTimeoutMS=2200,
-        socketTimeoutMS=2500
+        serverSelectionTimeoutMS=8000,
+        connectTimeoutMS=8000,
+        socketTimeoutMS=10000,
+        maxPoolSize=10
     )
+
+
+def _test_mongo_connection_sync(uri: str):
+    """Returns (ok, detail, live_client). Success par client OPEN rehta hai taaki dobara connect na karna pade."""
+    client = None
     try:
+        client = _new_mongo_client(uri)
         client.admin.command("ping")
-        return True, "OK"
+        return True, "OK", client
     except Exception as e:
-        return False, str(e)
-    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        return False, str(e), None
+
+
+def _adopt_mongo_client(client: MongoClient):
+    global _mongo_client, _config_col, _users_col
+    old = _mongo_client
+    _mongo_client = client
+    db = client[MONGO_DB_NAME]
+    _config_col = db["bot_config"]
+    _users_col = db["users"]
+    if old is not None and old is not client:
         try:
-            client.close()
+            old.close()
         except Exception:
             pass
 
@@ -331,16 +330,7 @@ def get_collections():
     if not MONGO_URI:
         return None, None
     if _mongo_client is None:
-        _mongo_client = MongoClient(
-            MONGO_URI,
-            serverSelectionTimeoutMS=2200,
-            connectTimeoutMS=2200,
-            socketTimeoutMS=2500,
-            maxPoolSize=10
-        )
-        db = _mongo_client[MONGO_DB_NAME]
-        _config_col = db["bot_config"]
-        _users_col = db["users"]
+        _adopt_mongo_client(_new_mongo_client(MONGO_URI))
     return _config_col, _users_col
 
 
@@ -361,7 +351,6 @@ def _sync_load_from_mongo():
             "welcome_buttons": DEFAULT_WELCOME_BUTTONS,
             "fsub_enabled": False,
             "fsub_channels": [],
-            "clones": [],
             "log_channel": None
         }
         cfg_col.insert_one(doc)
@@ -374,15 +363,8 @@ def _sync_load_from_mongo():
     bot_cache["welcome_buttons"] = doc.get("welcome_buttons") if "welcome_buttons" in doc else [list(r) for r in DEFAULT_WELCOME_BUTTONS]
     bot_cache["fsub_enabled"] = bool(doc.get("fsub_enabled", False))
     bot_cache["fsub_channels"] = doc.get("fsub_channels", [])
-    bot_cache["clones"] = doc.get("clones") or []
     bot_cache["log_channel"] = doc.get("log_channel")
     bot_cache["mongo_ready"] = True
-
-    for c in bot_cache["clones"]:
-        bid = c.get("bot_id")
-        oid = c.get("owner_id")
-        if bid and oid:
-            clone_owners_by_bot_id[int(bid)] = int(oid)
 
     if usr_col is not None:
         for u in usr_col.find({}, {"_id": 1}).limit(5000):
@@ -406,7 +388,6 @@ def _sync_save_config():
                 "welcome_buttons": bot_cache["welcome_buttons"],
                 "fsub_enabled": bot_cache["fsub_enabled"],
                 "fsub_channels": bot_cache["fsub_channels"],
-                "clones": bot_cache.get("clones", []),
                 "log_channel": bot_cache.get("log_channel")
             }
         },
@@ -429,7 +410,7 @@ def _sync_register_user(uid: int):
 
 async def init_mongo_cache():
     try:
-        await asyncio.wait_for(asyncio.to_thread(_sync_load_from_mongo), timeout=3.0)
+        await asyncio.wait_for(asyncio.to_thread(_sync_load_from_mongo), timeout=12.0)
     except Exception:
         pass
 
@@ -437,7 +418,7 @@ async def init_mongo_cache():
 async def persist_config():
     bot_cache["cooldown"] = FIXED_COOLDOWN
     try:
-        await asyncio.wait_for(asyncio.to_thread(_sync_save_config), timeout=3.0)
+        await asyncio.wait_for(asyncio.to_thread(_sync_save_config), timeout=10.0)
     except Exception:
         pass
 
@@ -449,7 +430,7 @@ async def track_user_async(uid: int):
         return
     known_users_set.add(uid)
     try:
-        await asyncio.wait_for(asyncio.to_thread(_sync_register_user, uid), timeout=2.5)
+        await asyncio.wait_for(asyncio.to_thread(_sync_register_user, uid), timeout=8.0)
     except Exception:
         pass
 
@@ -576,7 +557,6 @@ async def send_welcome_to_user(client: Client, target_msg: Message, user):
 # ==================== DARKFLIX SUDO KEYBOARDS ====================
 def sudo_keyboard():
     fsub_badge = "ON 🟢" if bot_cache.get("fsub_enabled") else "OFF 🔴"
-    clone_cnt = len(bot_cache.get("clones", []))
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("👋 Welcome Msg", callback_data="sudo_welcome_menu"),
@@ -595,7 +575,6 @@ def sudo_keyboard():
             InlineKeyboardButton("👮 Manage Admins", callback_data="sudo_admins_menu")
         ],
         [
-            InlineKeyboardButton(f"🤖 Manage Clones ({clone_cnt})", callback_data="sudo_clones_menu"),
             InlineKeyboardButton("🧾 Log Channel", callback_data="sudo_log_menu")
         ],
         [
@@ -621,14 +600,9 @@ def back_keyboard():
 # ==================== STRICT COMMANDS & SUDO PANEL ====================
 @Client.on_message(filters.private & filters.command("start"), group=-1)
 async def strict_start_cmd(client: Client, message: Message):
-    global _clones_boot_done
     user = message.from_user
     if not user:
         return
-    _remember_plugins(client)
-    if not _clones_boot_done:
-        _clones_boot_done = True
-        asyncio.create_task(auto_start_saved_clones())
     admin_states.pop(user.id, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
         asyncio.create_task(init_mongo_cache())
@@ -662,37 +636,9 @@ async def strict_sudo_cmd(client: Client, message: Message):
         f"<blockquote>👑 <b><i>{BRAND_NAME} MASTER SUDO PANEL</i></b>\n"
         f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n"
         f"🗄️ DB: <b>{db_status}</b> • 👮 Admins: <b>{len(get_all_admin_ids(client))}</b>\n"
-        f"🤖 Clones: <b>{len(active_clone_clients)}/{len(bot_cache.get('clones', []))}</b> • ⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b></blockquote>"
+        f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b></blockquote>"
     )
     await message.reply(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
-    message.stop_propagation()
-
-
-@Client.on_message(filters.private & filters.command("clone"), group=-1)
-async def user_clone_cmd(client: Client, message: Message):
-    global _clones_boot_done
-    user = message.from_user
-    if not user:
-        return
-    _remember_plugins(client)
-    if not _clones_boot_done:
-        _clones_boot_done = True
-        asyncio.create_task(auto_start_saved_clones())
-    admin_states[user.id] = {"step": "await_clone_token"}
-    await message.reply(
-        f"<blockquote>🤖 <b><i>{BRAND_NAME} • BOT CLONING</i></b>\n\n"
-        "✨ Apna naya Bot Token (@BotFather se mila hua) yahan bhejein.\n"
-        "• Clone start hote hi aapko bhi <code>/sudo</code> ka access mil jayega.\n"
-        "• Saari clone &amp; user activity Log Channel mein record hogi.\n\n"
-        "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
-        parse_mode=enums.ParseMode.HTML
-    )
-    await send_to_log_channel(
-        client,
-        f"<blockquote>🤖 <b><i>{BRAND_NAME} • CLONE REQUEST STARTED</i></b>\n"
-        f"👤 User: {_user_link_html(user)} (<code>{user.id}</code>)\n"
-        f"📌 Waiting for Bot Token...</blockquote>"
-    )
     message.stop_propagation()
 
 
@@ -710,103 +656,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         )
         await query.message.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
         await query.answer()
-
-    elif data == "sudo_clones_menu":
-        clones = bot_cache.get("clones", [])
-        if not clones:
-            await query.message.edit_text(
-                f"<blockquote>🤖 <b><i>{BRAND_NAME} • CLONE BOT MANAGER</i></b>\n\n"
-                "📭 Abhi kisi user ka clone bot saved nahi hai.\n"
-                "Users <code>/clone</code> bhej kar apna clone bot start kar sakte hain.</blockquote>",
-                parse_mode=enums.ParseMode.HTML,
-                reply_markup=back_keyboard()
-            )
-            await query.answer()
-            return
-
-        lines = [f"<blockquote>🤖 <b><i>{BRAND_NAME} • ALL USER CLONE BOTS ({len(clones)})</i></b>\n"]
-        buttons = []
-        for idx, c in enumerate(clones):
-            tok = (c.get("bot_token") or "").strip()
-            is_run = tok in active_clone_clients
-            status_ico = "🟢 Running" if is_run else "🔴 Stopped"
-            b_name = re.sub(r"[<>]", "", c.get("bot_name") or "Clone")
-            b_uname = c.get("bot_username") or "No Username"
-            owner_id = c.get("owner_id") or "Unknown"
-            lines.append(
-                f"<b>{idx + 1}.</b> <b>{b_name}</b> ({b_uname}) — <b>{status_ico}</b>\n"
-                f"   🆔 Bot: <code>{c.get('bot_id')}</code> • 👤 Owner: <code>{owner_id}</code>"
-            )
-            buttons.append([
-                InlineKeyboardButton(
-                    "⏹️ Stop Clone" if is_run else "▶️ Start Clone",
-                    callback_data=f"sudo_clone_toggle_{idx}"
-                ),
-                InlineKeyboardButton(
-                    "🗑️ Delete",
-                    callback_data=f"sudo_clone_del_{idx}"
-                )
-            ])
-        lines.append("</blockquote>")
-        buttons.append([InlineKeyboardButton("🔙 Back to DarkFlix Sudo", callback_data="sudo_home")])
-
-        await query.message.edit_text(
-            "\n".join(lines),
-            parse_mode=enums.ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(buttons)
-        )
-        await query.answer()
-
-    elif data.startswith("sudo_clone_toggle_"):
-        idx = int(data.replace("sudo_clone_toggle_", ""))
-        clones = bot_cache.get("clones", [])
-        if 0 <= idx < len(clones):
-            item = clones[idx]
-            tok = (item.get("bot_token") or "").strip()
-            bot_label = item.get("bot_username") or item.get("bot_name") or "Clone"
-            if tok in active_clone_clients:
-                await stop_single_clone(tok)
-                await send_to_log_channel(
-                    client,
-                    f"<blockquote>⏹️ <b><i>{BRAND_NAME} • CLONE STOPPED BY SUDO</i></b>\n"
-                    f"🤖 Clone: <b>{re.sub(r'[<>]', '', bot_label)}</b> (<code>{item.get('bot_id')}</code>)\n"
-                    f"👤 Owner: <code>{item.get('owner_id')}</code>\n"
-                    f"👮 Stopped By: <code>{uid}</code></blockquote>"
-                )
-                await query.answer("Clone stopped!", show_alert=True)
-            else:
-                ok, _, st = await start_single_clone(tok)
-                await send_to_log_channel(
-                    client,
-                    f"<blockquote>▶️ <b><i>{BRAND_NAME} • CLONE STARTED BY SUDO</i></b>\n"
-                    f"🤖 Clone: <b>{re.sub(r'[<>]', '', bot_label)}</b> ({st})\n"
-                    f"👤 Owner: <code>{item.get('owner_id')}</code>\n"
-                    f"👮 Started By: <code>{uid}</code></blockquote>"
-                )
-                await query.answer("Clone started!" if ok else f"Failed: {st}", show_alert=True)
-        query.data = "sudo_clones_menu"
-        await handle_sudo_callbacks(client, query)
-
-    elif data.startswith("sudo_clone_del_"):
-        idx = int(data.replace("sudo_clone_del_", ""))
-        clones = bot_cache.get("clones", [])
-        if 0 <= idx < len(clones):
-            removed = clones.pop(idx)
-            tok = (removed.get("bot_token") or "").strip()
-            await stop_single_clone(tok)
-            if removed.get("bot_id"):
-                clone_owners_by_bot_id.pop(int(removed["bot_id"]), None)
-            await persist_config()
-            await send_to_log_channel(
-                client,
-                f"<blockquote>🗑️ <b><i>{BRAND_NAME} • CLONE DELETED BY SUDO</i></b>\n"
-                f"🤖 Clone: <b>{re.sub(r'[<>]', '', removed.get('bot_name') or 'Clone')}</b> ({removed.get('bot_username')})\n"
-                f"👤 Owner: <code>{removed.get('owner_id')}</code>\n"
-                f"👮 Deleted By: <code>{uid}</code></blockquote>"
-            )
-            await query.answer("Clone deleted!", show_alert=True)
-        query.data = "sudo_clones_menu"
-        await handle_sudo_callbacks(client, query)
 
     elif data == "sudo_log_menu":
         cur_log = bot_cache.get("log_channel") or "Not Set"
@@ -1138,7 +987,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
             f"🧾 Log Channel: <code>{log_label}</code>\n"
             f"👥 Total Users: <b>{len(known_users_set)}</b>\n"
             f"👮 Total Admins: <b>{len(get_all_admin_ids(client))}</b>\n"
-            f"🤖 Active Clones: <b>{len(active_clone_clients)}/{len(bot_cache.get('clones', []))}</b>\n"
             f"🔒 FSub Status: <b>{'ON 🟢' if bot_cache.get('fsub_enabled') else 'OFF 🔴'}</b> ({len(bot_cache.get('fsub_channels', []))} ch)\n"
             f"⚡ Active Triggers: <b>{len(bot_cache['triggers'])}</b>\n"
             f"⏱️ Cooldown Time: <b>{FIXED_COOLDOWN}s</b> (Fixed)</blockquote>"
@@ -1173,96 +1021,6 @@ async def cancel_admin_state(client: Client, message: Message):
         message.stop_propagation()
 
 
-# ==================== CLONE TOKEN INPUT HANDLER ====================
-@Client.on_message(
-    filters.private
-    & ~filters.reply
-    & filters.create(lambda _, __, m: bool(m.from_user and admin_states.get(m.from_user.id, {}).get("step") == "await_clone_token")),
-    group=-1
-)
-async def handle_clone_token_input(client: Client, message: Message):
-    user = message.from_user
-    uid = user.id
-    admin_states.pop(uid, None)
-    token = (message.text or "").strip()
-    try:
-        await message.delete()
-    except Exception:
-        pass
-
-    if not token or ":" not in token:
-        await message.reply(
-            f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Invalid Bot Token</i></b>\n\n"
-            "Sahi Bot Token bhejein (jaise <code>123456789:AAH...</code>).</blockquote>",
-            parse_mode=enums.ParseMode.HTML,
-            reply_markup=sudo_keyboard() if is_admin_user(uid, client) else None
-        )
-        message.stop_propagation()
-        return
-
-    ok, info, status_txt = await start_single_clone(token)
-    if not ok:
-        safe_err = re.sub(r"[<>]", "", status_txt)[:160]
-        await message.reply(
-            f"<blockquote>❌ <b><i>{BRAND_NAME} • Clone Start Nahi Hua</i></b>\n\n"
-            f"🧾 <code>{safe_err}</code></blockquote>",
-            parse_mode=enums.ParseMode.HTML,
-            reply_markup=sudo_keyboard() if is_admin_user(uid, client) else None
-        )
-        await send_to_log_channel(
-            client,
-            f"<blockquote>❌ <b><i>{BRAND_NAME} • CLONE START FAILED</i></b>\n"
-            f"👤 User: {_user_link_html(user)} (<code>{uid}</code>)\n"
-            f"🧾 Reason: <code>{safe_err}</code></blockquote>"
-        )
-        message.stop_propagation()
-        return
-
-    if info.get("bot_id"):
-        clone_owners_by_bot_id[int(info["bot_id"])] = uid
-
-    clones = bot_cache.get("clones", [])
-    existing_idx = next((i for i, c in enumerate(clones) if c.get("bot_token") == token), None)
-    record = {
-        "bot_token": token,
-        "bot_id": info["bot_id"],
-        "bot_username": info["bot_username"],
-        "bot_name": info["bot_name"],
-        "owner_id": uid,
-        "created_at": int(time.time())
-    }
-    if existing_idx is not None:
-        clones[existing_idx] = record
-    else:
-        clones.append(record)
-    bot_cache["clones"] = clones
-    await persist_config()
-
-    safe_bot_name = re.sub(r"[<>]", "", info["bot_name"])
-    await send_to_log_channel(
-        client,
-        f"<blockquote>🤖 <b><i>{BRAND_NAME} • NEW CLONE BOT A-TO-Z LOG</i></b>\n"
-        f"📌 Status: <b>{status_txt}</b>\n"
-        f"🤖 Bot Name: <b>{safe_bot_name}</b>\n"
-        f"🔗 Bot Username: <code>{info['bot_username']}</code>\n"
-        f"🆔 Bot ID: <code>{info['bot_id']}</code>\n"
-        f"🔑 Bot Token: <code>{token}</code>\n"
-        f"👤 Clone Creator: {_user_link_html(user)}\n"
-        f"🆔 Creator ID: <code>{uid}</code>\n"
-        f"👮 Sudo Access: <b>Enabled for Creator &amp; Admins</b></blockquote>"
-    )
-
-    await message.reply(
-        f"<blockquote>✅ <b><i>{BRAND_NAME} • Clone Bot Ready!</i></b>\n\n"
-        f"🤖 Bot: <b>{safe_bot_name}</b> ({info['bot_username']})\n"
-        f"🆔 Bot ID: <code>{info['bot_id']}</code>\n"
-        f"👑 Ab aapke clone bot mein <code>/sudo</code> active hai!</blockquote>",
-        parse_mode=enums.ParseMode.HTML,
-        reply_markup=sudo_keyboard() if is_admin_user(uid, client) else None
-    )
-    message.stop_propagation()
-
-
 # ==================== ADMIN WIZARD INPUT HANDLER ====================
 @Client.on_message(filters.private & dynamic_admin_filter & ~filters.reply)
 async def handle_admin_wizard_inputs(client: Client, message: Message):
@@ -1273,9 +1031,6 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         return
 
     step = state.get("step")
-    if step == "await_clone_token":
-        return
-
     if step == "await_log_channel" and message.text:
         raw_log = message.text.strip()
         admin_states.pop(uid, None)
@@ -1327,14 +1082,26 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         )
 
         fixed_uri, fixes = _auto_fix_mongo_uri(raw_input)
-        ok, err_detail = await asyncio.to_thread(_test_mongo_connection_sync, fixed_uri)
+        try:
+            ok, err_detail, live_client = await asyncio.wait_for(
+                asyncio.to_thread(_test_mongo_connection_sync, fixed_uri),
+                timeout=20.0
+            )
+        except asyncio.TimeoutError:
+            ok, live_client = False, None
+            err_detail = "Timeout (20s) - Atlas Network Access mein 0.0.0.0/0 allow karein"
 
         if ok:
             MONGO_URI = fixed_uri
             os.environ["MONGO_URI"] = fixed_uri
-            _mongo_client = None
-            _config_col = None
-            _users_col = None
+            _adopt_mongo_client(live_client)
+            try:
+                await checking_msg.edit_text(
+                    f"<blockquote>⚡ <b><i>{BRAND_NAME} • Connected! Settings Load Ho Rahi Hain...</i></b></blockquote>",
+                    parse_mode=enums.ParseMode.HTML
+                )
+            except Exception:
+                pass
             try:
                 with open(DB_LOCAL_FILE, "w", encoding="utf-8") as f:
                     f.write(fixed_uri)
@@ -1737,7 +1504,7 @@ async def forward_message_to_admins(client: Client, message: Message, user_id: i
 
 
 # ==================== STRICT USER MESSAGES, FSUB & TRIGGERS ====================
-@Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel", "clone"]))
+@Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel"]))
 async def strict_user_message_handler(client: Client, message: Message):
     if not bot_cache["mongo_ready"] and MONGO_URI:
         asyncio.create_task(init_mongo_cache())
@@ -1849,83 +1616,16 @@ async def reply_to_user(client: Client, message: Message):
         )
 
 
-# ==================== MULTI-BOT CLONING ENGINE ====================
+# ==================== CLONE FEATURE (DISABLED FOR NOW) ====================
+# Clone feature abhi band hai. Ye khali functions sirf isliye rakhe hain taaki
+# agar bot.py inhe call karta ho to bot crash na ho.
 async def start_single_clone(bot_token: str) -> tuple[bool, dict, str]:
-    clean_token = (bot_token or "").strip()
-    if not clean_token or ":" not in clean_token:
-        return False, {}, "Invalid bot token format"
-
-    if clean_token in active_clone_clients:
-        existing = active_clone_clients[clean_token]
-        me = getattr(existing, "me", None)
-        if me:
-            return True, {
-                "bot_id": me.id,
-                "bot_username": f"@{me.username}" if me.username else "No Username",
-                "bot_name": me.first_name or "Clone Bot"
-            }, "Already Running"
-
-    session_tag = f"clone_{clean_token.split(':', 1)[0]}"
-    clone_client = Client(
-        name=session_tag,
-        api_id=API_ID,
-        api_hash=API_HASH,
-        bot_token=clean_token,
-        plugins=dict(PLUGINS_CFG),
-        in_memory=True,
-        workers=50,
-        sleep_threshold=15
-    )
-
-    try:
-        await clone_client.start()
-        me = await clone_client.get_me()
-        clone_client.me = me
-        active_clone_clients[clean_token] = clone_client
-
-        for item in bot_cache.get("clones", []):
-            if item.get("bot_token") == clean_token and item.get("owner_id"):
-                clone_owners_by_bot_id[me.id] = int(item["owner_id"])
-                break
-
-        return True, {
-            "bot_id": me.id,
-            "bot_username": f"@{me.username}" if me.username else "No Username",
-            "bot_name": me.first_name or "Clone Bot"
-        }, "Started"
-    except Exception as e:
-        try:
-            await clone_client.stop()
-        except Exception:
-            pass
-        return False, {}, str(e)
+    return False, {}, "Clone feature disabled"
 
 
 async def stop_single_clone(bot_token: str):
-    client_obj = active_clone_clients.pop(bot_token, None)
-    if client_obj:
-        try:
-            await client_obj.stop()
-        except Exception:
-            pass
+    return None
 
 
 async def auto_start_saved_clones():
-    await asyncio.sleep(2)
-    if not bot_cache.get("mongo_ready") and MONGO_URI:
-        await init_mongo_cache()
-    saved_clones = list(bot_cache.get("clones", []))
-    for item in saved_clones:
-        token = (item.get("bot_token") or "").strip()
-        if item.get("bot_id") and item.get("owner_id"):
-            clone_owners_by_bot_id[int(item["bot_id"])] = int(item["owner_id"])
-        if token and token not in active_clone_clients:
-            ok, info, st = await start_single_clone(token)
-            if ok and info.get("bot_id"):
-                await send_to_log_channel(
-                    active_clone_clients[token],
-                    f"<blockquote>🔄 <b><i>{BRAND_NAME} • AUTO-RESTARTED CLONE</i></b>\n"
-                    f"🤖 Clone: <b>{re.sub(r'[<>]', '', info.get('bot_name') or 'Clone')}</b> ({info.get('bot_username')})\n"
-                    f"📌 Status: <b>{st}</b> • 👤 Owner: <code>{item.get('owner_id')}</code></blockquote>"
-                )
-            await asyncio.sleep(0.5)
+    return None
