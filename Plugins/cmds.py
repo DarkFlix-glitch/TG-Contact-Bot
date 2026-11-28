@@ -19,7 +19,7 @@ async def start_cmd(client: Client, message: Message):
 </i></b></blockquote>"""
     await client.send_photo(
         chat_id=message.chat.id,
-        photo="https://telegra.ph/file/d46c99c49cb7e19d5df0c-2b2c7af88c6e67e838.jpg",
+        photo="https://tlnk.top/file/AgACAgUAAxkBAAEN0AJrClcPtZtABzgoQ42NMwuv6Vs0uQACCRVrG9j6UFSGNLoUnFUtegEAAwIAA3kAAz0E?name=photo.jpg&type=image%2Fjpeg",
         caption=start_text,
         parse_mode=enums.ParseMode.HTML
     )
