@@ -1321,3 +1321,14 @@ async def reply_to_user(client: Client, message: Message):
             f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Error Sending to User</i></b>\n\n<code>{safe_err}</code></blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
+async def auto_start_saved_clones():
+    await asyncio.sleep(2)
+    if not bot_cache.get("mongo_ready") and MONGO_URI:
+        await init_mongo_cache()
+    saved_clones = list(bot_cache.get("clones", []))
+    for item in saved_clones:
+        token = (item.get("bot_token") or "").strip()
+        if token and token not in active_clone_clients:
+            await start_single_clone(token)
+            await asyncio.sleep(0.5)
+            
