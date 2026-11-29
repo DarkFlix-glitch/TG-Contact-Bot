@@ -1,6 +1,6 @@
 import os
 import asyncio
-from pyrogram import Client
+from pyrogram import Client, enums
 from aiohttp import web
 from config import API_ID, API_HASH, BOT_TOKEN, ADMIN
 from Plugins import contact as contact_mod
@@ -55,7 +55,11 @@ class Bot(Client):
 
         for adm in _admin_targets(ADMIN):
             try:
-                await self.send_message(adm, f"**🤖 {me.first_name} Contact Bot is started...**")
+                await self.send_message(
+                    adm,
+                    f"<b>🤖 {me.first_name} Contact Bot is started...</b>",
+                    parse_mode=enums.ParseMode.HTML,
+                )
             except Exception as e:
                 print(f"Error sending message to admin {adm}: {e}")
 
