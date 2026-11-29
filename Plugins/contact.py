@@ -1,6 +1,8 @@
 import asyncio
+import functools
 import inspect
 import os
+import random
 import re
 import time
 from urllib.parse import quote_plus, urlsplit, urlunsplit
@@ -68,6 +70,15 @@ FIXED_COOLDOWN = 5  # Fixed 5 seconds cooldown
 MONGO_URI = os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI") or ""
 MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", "darkflix_contact_bot")
 DB_LOCAL_FILE = "db_uri.txt"
+
+# ==================== AUTO REACTION / AUTO DELETE SETTINGS ====================
+AUTO_DELETE_SECONDS = 10   # bot ke "seen / owner reply soon" jaise notice itne second baad delete
+CMD_DELETE_DELAY = 2       # command message (/start, /sudo, /cancel ...) itne second baad delete
+# Sirf wahi emojis jo Telegram bots ke liye reaction mein allowed hain
+REACTION_EMOJIS = [
+    "👍", "❤", "🔥", "🥰", "👏", "😁", "🤩", "🎉", "😍", "💯",
+    "⚡", "🏆", "😎", "🤝", "🙏", "👌", "🫡", "💘", "😘", "🤗", "🦄", "👀",
+]
 
 
 def _normalize_admins(raw_admin):
@@ -140,6 +151,8 @@ bot_cache = {
     "fsub_enabled": False,
     "fsub_channels": [],
     "log_channel": None,
+    "premium_emoji_enabled": True,
+    "premium_emojis": {},
     "mongo_ready": False
 }
 
@@ -351,7 +364,9 @@ def _sync_load_from_mongo():
             "welcome_buttons": DEFAULT_WELCOME_BUTTONS,
             "fsub_enabled": False,
             "fsub_channels": [],
-            "log_channel": None
+            "log_channel": None,
+            "premium_emoji_enabled": True,
+            "premium_emojis": []
         }
         cfg_col.insert_one(doc)
 
@@ -364,6 +379,12 @@ def _sync_load_from_mongo():
     bot_cache["fsub_enabled"] = bool(doc.get("fsub_enabled", False))
     bot_cache["fsub_channels"] = doc.get("fsub_channels", [])
     bot_cache["log_channel"] = doc.get("log_channel")
+    bot_cache["premium_emoji_enabled"] = bool(doc.get("premium_emoji_enabled", True))
+    bot_cache["premium_emojis"] = {
+        str(i.get("e")): str(i.get("id"))
+        for i in (doc.get("premium_emojis") or [])
+        if isinstance(i, dict) and i.get("e") and i.get("id")
+    }
     bot_cache["mongo_ready"] = True
 
     if usr_col is not None:
@@ -388,7 +409,11 @@ def _sync_save_config():
                 "welcome_buttons": bot_cache["welcome_buttons"],
                 "fsub_enabled": bot_cache["fsub_enabled"],
                 "fsub_channels": bot_cache["fsub_channels"],
-                "log_channel": bot_cache.get("log_channel")
+                "log_channel": bot_cache.get("log_channel"),
+                "premium_emoji_enabled": bool(bot_cache.get("premium_emoji_enabled", True)),
+                "premium_emojis": [
+                    {"e": k, "id": v} for k, v in (bot_cache.get("premium_emojis") or {}).items()
+                ]
             }
         },
         upsert=True
@@ -431,6 +456,116 @@ async def track_user_async(uid: int):
     known_users_set.add(uid)
     try:
         await asyncio.wait_for(asyncio.to_thread(_sync_register_user, uid), timeout=8.0)
+    except Exception:
+        pass
+
+
+# ==================== 3D (PREMIUM) EMOJI ENGINE ====================
+# Bot ke saare HTML messages mein normal emoji ko premium/3D emoji se badal deta hai.
+# Zaroori: bot ke owner ke paas Telegram Premium hona chahiye.
+_PE_SPLIT_RE = re.compile(r'(<emoji id="\d+">.*?</emoji>|<code>.*?</code>|<pre>.*?</pre>)', re.DOTALL)
+
+
+def apply_premium_emojis(text):
+    if not isinstance(text, str) or not text:
+        return text
+    if not bot_cache.get("premium_emoji_enabled"):
+        return text
+    mapping = bot_cache.get("premium_emojis") or {}
+    if not mapping:
+        return text
+    keys = sorted(mapping.keys(), key=len, reverse=True)
+    pattern = re.compile("(" + "|".join(re.escape(k) for k in keys) + ")\ufe0f?")
+    parts = _PE_SPLIT_RE.split(text)
+    for i in range(0, len(parts), 2):
+        if parts[i]:
+            parts[i] = pattern.sub(
+                lambda m: f'<emoji id="{mapping[m.group(1)]}">{m.group(0)}</emoji>',
+                parts[i]
+            )
+    return "".join(parts)
+
+
+def _patch_client_for_premium_emojis():
+    if getattr(Client, "_darkflix_pe_patched", False) is True:
+        return
+
+    def _wrap(method_name: str, text_kw: str, text_pos: int):
+        orig = getattr(Client, method_name, None)
+        if orig is None:
+            return
+
+        @functools.wraps(orig)
+        async def wrapper(self, *args, **kwargs):
+            new_args, new_kwargs = args, kwargs
+            try:
+                if kwargs.get("parse_mode") == enums.ParseMode.HTML:
+                    new_kwargs = dict(kwargs)
+                    if isinstance(new_kwargs.get(text_kw), str):
+                        new_kwargs[text_kw] = apply_premium_emojis(new_kwargs[text_kw])
+                    elif len(args) > text_pos and isinstance(args[text_pos], str):
+                        new_args = (
+                            tuple(args[:text_pos])
+                            + (apply_premium_emojis(args[text_pos]),)
+                            + tuple(args[text_pos + 1:])
+                        )
+            except Exception:
+                new_args, new_kwargs = args, kwargs
+
+            if new_args == args and new_kwargs == kwargs:
+                return await orig(self, *args, **kwargs)
+            try:
+                return await orig(self, *new_args, **new_kwargs)
+            except FloodWait:
+                raise
+            except Exception:
+                # premium emoji ki wajah se fail ho to normal emoji ke saath dobara bhejo
+                return await orig(self, *args, **kwargs)
+
+        setattr(Client, method_name, wrapper)
+
+    _wrap("send_message", "text", 1)
+    _wrap("edit_message_text", "text", 2)
+    _wrap("send_photo", "caption", 2)
+    Client._darkflix_pe_patched = True
+
+
+_patch_client_for_premium_emojis()
+
+
+# ==================== AUTO DELETE & AUTO REACTION HELPERS ====================
+_bg_tasks: set = set()
+
+
+def _spawn(coro):
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
+
+
+async def _delete_after(msg, delay: float):
+    try:
+        await asyncio.sleep(delay)
+        await msg.delete()
+    except Exception:
+        pass
+
+
+def delete_later(msg, delay: float = AUTO_DELETE_SECONDS):
+    if msg is not None:
+        _spawn(_delete_after(msg, delay))
+
+
+async def react_random(client: Client, message: Message):
+    emoji = random.choice(REACTION_EMOJIS)
+    try:
+        await message.react(emoji=emoji)
+        return
+    except Exception:
+        pass
+    try:
+        await client.send_reaction(chat_id=message.chat.id, message_id=message.id, emoji=emoji)
     except Exception:
         pass
 
@@ -557,6 +692,7 @@ async def send_welcome_to_user(client: Client, target_msg: Message, user):
 # ==================== DARKFLIX SUDO KEYBOARDS ====================
 def sudo_keyboard():
     fsub_badge = "ON 🟢" if bot_cache.get("fsub_enabled") else "OFF 🔴"
+    pe_badge = "ON 🟢" if bot_cache.get("premium_emoji_enabled") else "OFF 🔴"
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("👋 Welcome Msg", callback_data="sudo_welcome_menu"),
@@ -582,6 +718,9 @@ def sudo_keyboard():
             InlineKeyboardButton(f"⏱️ Cooldown: {FIXED_COOLDOWN}s 🔒", callback_data="sudo_cooldown")
         ],
         [
+            InlineKeyboardButton(f"✨ 3D Emoji: {pe_badge}", callback_data="sudo_pe_menu")
+        ],
+        [
             InlineKeyboardButton("🗄️ Set DB", callback_data="sudo_set_db"),
             InlineKeyboardButton("🔄 Sync DB", callback_data="sudo_sync")
         ],
@@ -603,6 +742,7 @@ async def strict_start_cmd(client: Client, message: Message):
     user = message.from_user
     if not user:
         return
+    delete_later(message, CMD_DELETE_DELAY)
     admin_states.pop(user.id, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
         asyncio.create_task(init_mongo_cache())
@@ -628,6 +768,7 @@ async def strict_start_cmd(client: Client, message: Message):
 @Client.on_message(filters.private & filters.command("sudo") & dynamic_admin_filter, group=-1)
 async def strict_sudo_cmd(client: Client, message: Message):
     uid = message.from_user.id
+    delete_later(message, CMD_DELETE_DELAY)
     admin_states.pop(uid, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
         await init_mongo_cache()
@@ -656,6 +797,62 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         )
         await query.message.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
         await query.answer()
+
+    elif data == "sudo_pe_menu":
+        enabled = bot_cache.get("premium_emoji_enabled", True)
+        mapping = bot_cache.get("premium_emojis") or {}
+        shown = " ".join(list(mapping.keys())[:40]) if mapping else "—"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                "🔴 Turn OFF 3D Emoji" if enabled else "🟢 Turn ON 3D Emoji",
+                callback_data="sudo_pe_toggle"
+            )],
+            [InlineKeyboardButton("➕ Set 3D Emojis", callback_data="sudo_pe_set")],
+            [InlineKeyboardButton("🗑️ Clear 3D Emojis", callback_data="sudo_pe_clear")],
+            [InlineKeyboardButton("🔙 Back to DarkFlix Sudo", callback_data="sudo_home")]
+        ])
+        await query.message.edit_text(
+            f"<blockquote>✨ <b><i>{BRAND_NAME} • 3D (PREMIUM) EMOJI</i></b>\n\n"
+            f"📡 Status: <b>{'ACTIVE 🟢' if enabled else 'DISABLED 🔴'}</b>\n"
+            f"🎨 Saved Emojis: <b>{len(mapping)}</b>\n"
+            f"🧩 List: {shown}\n\n"
+            "💡 <b>Set 3D Emojis</b> dabakar apne premium/3D emoji bhejein, bot unhe "
+            "apne saare messages mein normal emoji ki jagah lagayega.\n"
+            "⚠️ Bot ke owner ke paas Telegram Premium hona zaroori hai.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=kb
+        )
+        await query.answer()
+
+    elif data == "sudo_pe_toggle":
+        bot_cache["premium_emoji_enabled"] = not bot_cache.get("premium_emoji_enabled", True)
+        await persist_config()
+        await query.answer(
+            f"3D Emoji {'ON 🟢' if bot_cache['premium_emoji_enabled'] else 'OFF 🔴'} kar diya gaya!",
+            show_alert=True
+        )
+        query.data = "sudo_pe_menu"
+        await handle_sudo_callbacks(client, query)
+
+    elif data == "sudo_pe_set":
+        admin_states[uid] = {"step": "await_premium_emojis"}
+        await query.message.edit_text(
+            f"<blockquote>➕ <b><i>{BRAND_NAME} • SEND 3D EMOJIS</i></b>\n\n"
+            "✨ Ek message mein apne premium/3D emoji bhejein (ek saath kitne bhi).\n"
+            "Example: 🎬 💎 ✨ 👑 🔥 ⚡ 💬 📺 (sab premium wale)\n\n"
+            "Bot jis normal emoji ko replace karega wo wahi hoga jo aapke premium emoji ka original emoji hai.\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
+        await query.answer()
+
+    elif data == "sudo_pe_clear":
+        bot_cache["premium_emojis"] = {}
+        await persist_config()
+        await query.answer("Saare 3D emoji hata diye gaye!", show_alert=True)
+        query.data = "sudo_pe_menu"
+        await handle_sudo_callbacks(client, query)
 
     elif data == "sudo_log_menu":
         cur_log = bot_cache.get("log_channel") or "Not Set"
@@ -1012,6 +1209,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
 @Client.on_message(filters.private & filters.command("cancel"), group=-1)
 async def cancel_admin_state(client: Client, message: Message):
     uid = message.from_user.id
+    delete_later(message, CMD_DELETE_DELAY)
     if admin_states.pop(uid, None):
         await message.reply(
             f"<blockquote>🛑 <b><i>{BRAND_NAME} • Action Cancelled.</i></b></blockquote>",
@@ -1069,6 +1267,38 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=sudo_keyboard()
             )
+
+    elif step == "await_premium_emojis":
+        html_src = ""
+        if message.text:
+            html_src = message.text.html or ""
+        elif message.caption:
+            html_src = message.caption.html or ""
+        found = re.findall(r'<emoji id="(\d+)">(.*?)</emoji>', html_src, flags=re.DOTALL)
+        if not found:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Premium Emoji Nahi Mila</i></b>\n\n"
+                "Message mein premium/3D emoji hone chahiye (normal emoji nahi). Dobara bhejein.</blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        added = []
+        for emoji_id, ch in found:
+            key = ch.replace("\ufe0f", "").strip()
+            if not key:
+                continue
+            bot_cache["premium_emojis"][key] = emoji_id
+            if key not in added:
+                added.append(key)
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>✅ <b><i>{BRAND_NAME} • 3D Emojis Saved!</i></b>\n\n"
+            f"🎨 Added/Updated: <b>{len(added)}</b>\n"
+            f"🧩 {' '.join(added)}\n"
+            f"📚 Total Saved: <b>{len(bot_cache['premium_emojis'])}</b></blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
 
     elif step == "await_db_uri" and message.text:
         raw_input = message.text.strip()
@@ -1524,6 +1754,11 @@ async def strict_user_message_handler(client: Client, message: Message):
         await log_outgoing_to_user(client, user_id, "FSub Blocked User Msg", message.text or "[Media]")
         return
 
+    if message.text and message.text.startswith("/"):
+        delete_later(message, CMD_DELETE_DELAY + 3)  # koi bhi command bot ke kaam ke baad delete
+    else:
+        _spawn(react_random(client, message))  # har user message par random emoji reaction
+
     matched_kw = None
     if message.text and not message.text.startswith("/"):
         text_lower = message.text.lower().strip()
@@ -1545,11 +1780,13 @@ async def strict_user_message_handler(client: Client, message: Message):
         current_time = time.time()
         if current_time - user_cooldowns.get(user_id, 0) >= FIXED_COOLDOWN:
             wait_txt = f"{BRAND_NAME} • Owner Will Reply Soon.. ({MAIN_CHANNEL})"
-            await message.reply(
-                f"<blockquote>✨ <b><i>{BRAND_NAME} • Owner Will Reply Soon</i></b>.. 💎\n"
+            notice_msg = await message.reply(
+                f"<blockquote>✨ <b><i>{BRAND_NAME} • Message Seen &amp; Sent ✅</i></b>\n"
+                f"👑 Owner Will Reply Soon.. 💎\n"
                 f"📺 <code>{MAIN_CHANNEL}</code></blockquote>",
                 parse_mode=enums.ParseMode.HTML
             )
+            delete_later(notice_msg, AUTO_DELETE_SECONDS)
             user_cooldowns[user_id] = current_time
             await log_outgoing_to_user(client, user_id, "Cooldown Notice Sent", wait_txt)
         else:
@@ -1597,10 +1834,11 @@ async def reply_to_user(client: Client, message: Message):
 
     try:
         await message.copy(user_id)
-        await message.reply(
+        delivered_msg = await message.reply(
             f"<blockquote>✅ <b><i>{BRAND_NAME} • Delivered</i></b></blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
+        delete_later(delivered_msg, AUTO_DELETE_SECONDS)
         await log_outgoing_to_user(
             client,
             user_id,
