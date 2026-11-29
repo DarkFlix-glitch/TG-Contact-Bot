@@ -1,6 +1,7 @@
 import os
 import asyncio
 from pyrogram import Client, enums
+from pyrogram.errors import FloodWait
 from aiohttp import web
 from config import API_ID, API_HASH, BOT_TOKEN, ADMIN
 from Plugins import contact as contact_mod
@@ -46,7 +47,14 @@ class Bot(Client):
         except Exception as e:
             print(f"Web server error: {e}")
 
-        await super().start(*args, **kwargs)
+        while True:
+            try:
+                await super().start(*args, **kwargs)
+                break
+            except FloodWait as fw:
+                wait_sec = int(getattr(fw, "value", 60)) + 2
+                print(f"FloodWait on start: sleeping {wait_sec}s...")
+                await asyncio.sleep(wait_sec)
 
         me = await self.get_me()
         print(f"Bot Started as {me.first_name}")
@@ -64,7 +72,10 @@ class Bot(Client):
                 print(f"Error sending message to admin {adm}: {e}")
 
     async def stop(self, *args):
-        await super().stop()
+        try:
+            await super().stop()
+        except Exception:
+            pass
         print("Bot stopped.")
 
 
