@@ -1,10 +1,14 @@
 import asyncio
+import difflib
 import functools
+import html as _html
 import inspect
 import os
 import random
 import re
 import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote_plus, urlsplit, urlunsplit
 from pyrogram import Client, filters, enums
 from pyrogram.errors import FloodWait, UserIsBlocked, InputUserDeactivated, UserNotParticipant
@@ -14,9 +18,6 @@ from pymongo import MongoClient
 from config import ADMIN
 
 # ==================== BUTTON COLORS (Bot API 9.4+) ====================
-# Telegram sirf 3 colors deta hai: "danger" (red), "success" (green), "primary" (blue).
-# Style na ho ya None ho to default (normal/transparent look) dikhta hai.
-# Normal Pyrogram 'style' support nahi karta -> tab button bina color ke chalega (error nahi aayega).
 BUTTON_COLORS_ENABLED = True
 
 _DANGER_WORDS = ("delete", "remove", "clear", "stop", "turn off", "reset", "close", "🗑", "⏹")
@@ -26,13 +27,13 @@ _SUCCESS_WORDS = ("turn on", "verify", "add", "save", "set", "▶️")
 def _auto_button_style(text: str, callback_data, url) -> str | None:
     t = (text or "").lower()
     if "back" in t:
-        return None  # transparent / default
+        return None
     if any(w in t for w in _DANGER_WORDS):
-        return "danger"  # red
+        return "danger"
     if any(w in t for w in _SUCCESS_WORDS):
-        return "success"  # green
+        return "success"
     if url or str(callback_data or "").startswith("sudo_"):
-        return "primary"  # blue
+        return "primary"
     return None
 
 
@@ -50,14 +51,13 @@ def _convert_style(style: str):
 
 
 def InlineKeyboardButton(text, *args, style="auto", **kwargs):
-    """Drop-in button: style="auto" (default) | "primary" | "success" | "danger" | None (transparent)."""
     if style == "auto":
         style = _auto_button_style(text, kwargs.get("callback_data"), kwargs.get("url"))
     if BUTTON_COLORS_ENABLED and _BTN_SUPPORTS_STYLE and style:
         try:
             return _PyroButton(text, *args, style=_convert_style(style), **kwargs)
         except Exception:
-            pass  # library color support nahi karti -> plain button
+            pass
     return _PyroButton(text, *args, **kwargs)
 
 
@@ -65,16 +65,32 @@ def InlineKeyboardButton(text, *args, style="auto", **kwargs):
 BRAND_NAME = "DarkFlix"
 MAIN_CHANNEL = "@allhty4ku"
 MAIN_CHANNEL_URL = "https://t.me/allhty4ku"
-FIXED_COOLDOWN = 5  # Fixed 5 seconds cooldown
+FIXED_COOLDOWN = 5
 
 MONGO_URI = os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI") or ""
 MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", "darkflix_contact_bot")
 DB_LOCAL_FILE = "db_uri.txt"
 
+# ==================== OWNER & ADS SETTINGS ====================
+OWNER_USERNAME = "@DarkVIPown"
+OWNER_URL = "https://t.me/DarkVIPown"
+ADS_INTERVAL_SECONDS = 600
+
+# ==================== BUTTON POPUP SETTINGS ====================
+POPUP_ENABLED = True
+POPUP_AS_ALERT = True
+POPUP_FOR_ADMINS = True
+OWNER_POPUP_LINE = f"👑 Owner: {OWNER_USERNAME}"
+
+# ==================== COMMANDS & LOG SETTINGS ====================
+ADMIN_ONLY_COMMANDS = ["sudo", "cancel"]
+KNOWN_BOT_COMMANDS = {"start", "sudo", "cancel"}
+IST = timezone(timedelta(hours=5, minutes=30))
+LOG_LINE = "━━━━━━━━━━━━━━━━"
+
 # ==================== AUTO REACTION / AUTO DELETE SETTINGS ====================
-AUTO_DELETE_SECONDS = 10   # bot ke "seen / owner reply soon" jaise notice itne second baad delete
-CMD_DELETE_DELAY = 2       # command message (/start, /sudo, /cancel ...) itne second baad delete
-# Sirf wahi emojis jo Telegram bots ke liye reaction mein allowed hain
+AUTO_DELETE_SECONDS = 10
+CMD_DELETE_DELAY = 3
 REACTION_EMOJIS = [
     "👍", "❤", "🔥", "🥰", "👏", "😁", "🤩", "🎉", "😍", "💯",
     "⚡", "🏆", "😎", "🤝", "🙏", "👌", "🫡", "💘", "😘", "🤗", "🦄", "👀",
@@ -99,12 +115,14 @@ def _normalize_admins(raw_admin):
 BASE_ADMIN_IDS = _normalize_admins(ADMIN)
 PRIMARY_ADMIN = BASE_ADMIN_IDS[0] if BASE_ADMIN_IDS else int(ADMIN)
 
-# Runtime memory dictionaries
 user_cooldowns = {}
+user_ad_last = {}
 message_memory = {}
 admin_states = {}
 known_users_set = set()
-MAX_MEMORY_LIMIT = 300
+known_user_names: dict = {}
+user_trigger_last: dict = {}
+MAX_MEMORY_LIMIT = 3000
 
 DEFAULT_WELCOME_PHOTO = (
     "https://tlnk.top/file/AgACAgUAAxkBAAEN0AJrClcPtZtABzgoQ42NMwuv6Vs0uQACCRVrG9j6UFSGNLoUnFUtegEAAwIAA3kAAz0E"
@@ -113,11 +131,12 @@ DEFAULT_WELCOME_PHOTO = (
 
 DEFAULT_WELCOME_MSG = (
     f"<blockquote>🎬 <b><i>WELCOME TO {BRAND_NAME} OFFICIAL DESK</i></b> ✨\n\n"
-    "👋 <b>Hello {name}!</b> (<code>{username}</code>)\n"
+    "👋 <b>Hello {name}!</b> ({username})\n"
     f"💎 <i>Aapka swagat hai {BRAND_NAME} ke Official Support Desk par.</i>\n"
     "💬 Apna message, query ya order detail yahan bhejein—team jald reply karegi.\n\n"
-    f"🆔 <b>Your ID:</b> <code>{id}</code>\n"
-    f"📺 <b>Main Channel:</b> <code>{MAIN_CHANNEL}</code></blockquote>"
+    f"🆔 <b>Your ID:</b> <code>{{id}}</code>\n"
+    f"📺 <b>Main Channel:</b> <code>{MAIN_CHANNEL}</code>\n"
+    f"👑 <b>Owner:</b> {OWNER_USERNAME}</blockquote>"
 )
 
 DEFAULT_WELCOME_BUTTONS = [
@@ -126,14 +145,23 @@ DEFAULT_WELCOME_BUTTONS = [
 
 DEFAULT_TRIGGERS = [
     {
-        "keywords": ["price", "prize", "rate", "kitne ka", "cost", "kya hai eska", "kya price", "plan"],
+        "keywords": [
+            "price", "prize", "rate", "kitne ka", "cost", "kya hai eska", "kya price", "plan",
+            "kimat", "kitna", "kitne", "prc", "charges", "amount", "paisa", "fees", "how much",
+            "kitna lagega", "kitne me", "kitne mein", "rate kya", "price kya", "prc kya", "kya rate",
+            "db", "vault", "18+", "movie db", "mega db", "indexing", "forwarding"
+        ],
         "messages": [
             f"<blockquote>🎬 <b><i>{BRAND_NAME} • Plans &amp; Pricing</i></b>\n\n⚡ Jis plan ya item ki price chahiye uska exact naam likh kar bhejein.\n📺 Main Channel: <code>{MAIN_CHANNEL}</code></blockquote>",
             f"<blockquote>💎 <b><i>{BRAND_NAME} • Instant Support</i></b>\n\n🔥 Aapka message team ko mil jayega, jald hi best update milega.</blockquote>"
         ]
     },
     {
-        "keywords": ["hai kya", "available", "stock", "ye chiz hai", "mil jayega", "channel"],
+        "keywords": [
+            "hai kya", "hai ky", "h kya", "available", "avl", "avail", "stock", "stk", "ye chiz hai",
+            "mil jayega", "mil jaega", "milega", "hai bhai", "hai bro", "hai sir", "channel",
+            "db hai kya", "db h kya", "hai ky db", "kya hai"
+        ],
         "messages": [
             f"<blockquote>✨ <b><i>{BRAND_NAME} • Availability &amp; Updates</i></b>\n\n🚀 Jo cheez ya update chahiye uska naam likhein.\n📺 Official Channel: <code>{MAIN_CHANNEL}</code></blockquote>",
             f"<blockquote>👑 <b><i>{BRAND_NAME} • Live Desk</i></b>\n\n💬 Direct message bhejein, owner jald reply karenge.</blockquote>"
@@ -153,6 +181,8 @@ bot_cache = {
     "log_channel": None,
     "premium_emoji_enabled": True,
     "premium_emojis": {},
+    "ad": {"enabled": False, "text": "", "photo": "", "buttons": []},
+    "magic_buttons": [],
     "mongo_ready": False
 }
 
@@ -169,7 +199,6 @@ def is_admin_user(uid: int, client: Client | None = None) -> bool:
     return bool(uid and uid in get_all_admin_ids(client))
 
 
-# FIX: pyrogram filter signature = (filter, client, message)
 dynamic_admin_filter = filters.create(
     lambda _, c, m: bool(m.from_user and m.from_user.id in get_all_admin_ids(c))
 )
@@ -179,16 +208,70 @@ _config_col = None
 _users_col = None
 
 
+def get_cooldown() -> int:
+    try:
+        v = int(bot_cache.get("cooldown", FIXED_COOLDOWN))
+    except Exception:
+        v = FIXED_COOLDOWN
+    return max(1, min(v, 3600))
+
+
+def _esc(t) -> str:
+    return _html.escape(str(t if t is not None else ""), quote=False)
+
+
+def _display_name(user) -> str:
+    fn = getattr(user, "first_name", None) or ""
+    ln = getattr(user, "last_name", None) or ""
+    name = (str(fn) + (" " + str(ln) if ln else "")).strip()
+    return name or "User"
+
+
+def mention_by_id(uid, name=None) -> str:
+    return f'<a href="tg://user?id={uid}">{_esc(name or "User")}</a>'
+
+
+def mention_html(user) -> str:
+    return mention_by_id(getattr(user, "id", 0), _display_name(user))
+
+
+def username_html(user) -> str:
+    un = getattr(user, "username", None)
+    return f'<a href="https://t.me/{un}">@{un}</a>' if un else ""
+
+
 def _user_link_html(user) -> str:
     if not user:
         return "<b>Unknown User</b>"
-    safe_name = re.sub(r"[<>]", "", user.first_name or "User")
-    uname = f" (@{user.username})" if user.username else ""
-    return f'<a href="tg://user?id={user.id}"><b>{safe_name}</b></a>{uname}'
+    extra = username_html(user)
+    return mention_html(user) + (f" • {extra}" if extra else "")
 
 
-def _bot_source_label(client: Client) -> str:
-    return "Main Bot"
+def render_user_vars(text, uid, name="Friend", username=None):
+    if not text:
+        return text
+    nm = mention_by_id(uid, name)
+    un = f"@{username}" if username else "No Username"
+    if "{" in text:
+        for k, v in (
+            ("{name}", nm), ("{mention}", nm), ("{username}", un), ("{id}", str(uid)),
+            ("{brand}", BRAND_NAME), ("{channel}", MAIN_CHANNEL), ("{owner}", OWNER_USERNAME),
+        ):
+            text = text.replace(k, v)
+    # Agar post ya welcome mein pehle se plain name likha ho to usko bhi clickable banao
+    plain_name = (name or "").strip()
+    if plain_name and len(plain_name) >= 2 and plain_name.lower() not in ("user", "friend"):
+        pattern = re.compile(
+            r"(?<!</a>)(?<!'>)(?<!\">)\b" + re.escape(plain_name) + r"\b(?![^<]*</a>)",
+            re.IGNORECASE
+        )
+        if not re.search(rf'href=["\']tg://user\?id={uid}["\']', text):
+            text = pattern.sub(lambda _: nm, text, count=1)
+    return text
+
+
+def render_vars(text, user):
+    return render_user_vars(text, getattr(user, "id", 0), _display_name(user), getattr(user, "username", None))
 
 
 def _resolve_log_target():
@@ -216,36 +299,37 @@ async def send_to_log_channel(client: Client, html_text: str):
         print(f"[Log Channel Error]: {e}")
 
 
-async def log_outgoing_to_user(
-    client: Client,
-    target_user_id: int,
-    event_name: str,
-    detail_text: str,
-    source_msg: Message | None = None
-):
+def _now_ist_str() -> str:
+    return datetime.now(IST).strftime("%d %b %Y • %I:%M:%S %p")
+
+
+async def log_event(client, icon, title, user=None, user_id=None, fields=None, body=None, copy_msg=None):
     target = _resolve_log_target()
     if not target:
         return
     try:
-        safe_event = re.sub(r"[<>]", "", event_name)
-        safe_detail = re.sub(r"[<>]", "", detail_text)[:600]
-        src_bot = _bot_source_label(client)
+        lines = [f"{icon} <b>{_esc(title)}</b>", LOG_LINE]
+        if user is not None:
+            lines.append(f"👤 <b>User:</b> {_user_link_html(user)}")
+            lines.append(f"🆔 <b>ID:</b> <code>{user.id}</code>")
+        elif user_id:
+            lines.append(f"👤 <b>User:</b> {mention_by_id(user_id, known_user_names.get(user_id))}")
+            lines.append(f"🆔 <b>ID:</b> <code>{user_id}</code>")
+        for label, value in (fields or []):
+            lines.append(f"{label}: {value}")
+        if body:
+            lines.append(f"💬 <b>Message:</b>\n<code>{_esc(str(body)[:700])}</code>")
+        lines.append(f"🕒 {_now_ist_str()}")
         await client.send_message(
             chat_id=target,
-            text=(
-                f"<blockquote>📤 <b><i>{BRAND_NAME} • OUTGOING USER LOG</i></b>\n"
-                f"🤖 Via: <b>{src_bot}</b>\n"
-                f"📌 Action: <b>{safe_event}</b>\n"
-                f"👤 User ID: <code>{target_user_id}</code>\n"
-                f"💬 Sent Info: <code>{safe_detail}</code></blockquote>"
-            ),
+            text="<blockquote>" + "\n".join(lines) + "</blockquote>",
             parse_mode=enums.ParseMode.HTML,
             disable_web_page_preview=True
         )
-        if source_msg is not None:
-            await source_msg.copy(target)
+        if copy_msg is not None:
+            await copy_msg.copy(target)
     except Exception as e:
-        print(f"[Outgoing Log Error]: {e}")
+        print(f"[Log Event Error]: {e}")
 
 
 # ==================== DB URI AUTO-FIX & CONNECTION CHECK ====================
@@ -298,7 +382,6 @@ def _new_mongo_client(uri: str) -> MongoClient:
 
 
 def _test_mongo_connection_sync(uri: str):
-    """Returns (ok, detail, live_client). Success par client OPEN rehta hai taaki dobara connect na karna pade."""
     client = None
     try:
         client = _new_mongo_client(uri)
@@ -366,20 +449,35 @@ def _sync_load_from_mongo():
             "fsub_channels": [],
             "log_channel": None,
             "premium_emoji_enabled": True,
-            "premium_emojis": []
+            "premium_emojis": [],
+            "ad": {"enabled": False, "text": "", "photo": "", "buttons": []}
         }
         cfg_col.insert_one(doc)
 
-    bot_cache["cooldown"] = FIXED_COOLDOWN
+    try:
+        bot_cache["cooldown"] = max(1, min(int(doc.get("cooldown", FIXED_COOLDOWN)), 3600))
+    except Exception:
+        bot_cache["cooldown"] = FIXED_COOLDOWN
     bot_cache["triggers"] = doc.get("triggers") or [dict(t) for t in DEFAULT_TRIGGERS]
     bot_cache["extra_admins"] = [int(x) for x in doc.get("extra_admins", []) if str(x).isdigit()]
-    bot_cache["welcome_msg"] = doc.get("welcome_msg") or DEFAULT_WELCOME_MSG
+    _wm = doc.get("welcome_msg") or DEFAULT_WELCOME_MSG
+    if "built-in function id" in _wm:
+        _wm = DEFAULT_WELCOME_MSG
+    bot_cache["welcome_msg"] = _wm
     bot_cache["welcome_photo"] = doc.get("welcome_photo") if "welcome_photo" in doc else DEFAULT_WELCOME_PHOTO
     bot_cache["welcome_buttons"] = doc.get("welcome_buttons") if "welcome_buttons" in doc else [list(r) for r in DEFAULT_WELCOME_BUTTONS]
     bot_cache["fsub_enabled"] = bool(doc.get("fsub_enabled", False))
     bot_cache["fsub_channels"] = doc.get("fsub_channels", [])
     bot_cache["log_channel"] = doc.get("log_channel")
     bot_cache["premium_emoji_enabled"] = bool(doc.get("premium_emoji_enabled", True))
+    bot_cache["magic_buttons"] = [
+        b for b in (doc.get("magic_buttons") or [])
+        if isinstance(b, dict) and b.get("id") and b.get("text")
+    ]
+    bot_cache["ad"] = {
+        "enabled": False, "text": "", "photo": "", "buttons": [],
+        **(doc.get("ad") or {})
+    }
     bot_cache["premium_emojis"] = {
         str(i.get("e")): str(i.get("id"))
         for i in (doc.get("premium_emojis") or [])
@@ -388,9 +486,11 @@ def _sync_load_from_mongo():
     bot_cache["mongo_ready"] = True
 
     if usr_col is not None:
-        for u in usr_col.find({}, {"_id": 1}).limit(5000):
+        for u in usr_col.find({}, {"_id": 1, "name": 1}).limit(5000):
             if "_id" in u:
                 known_users_set.add(u["_id"])
+                if u.get("name"):
+                    known_user_names[u["_id"]] = u["name"]
 
 
 def _sync_save_config():
@@ -401,7 +501,8 @@ def _sync_save_config():
         {"_id": "main_settings"},
         {
             "$set": {
-                "cooldown": FIXED_COOLDOWN,
+                "cooldown": get_cooldown(),
+                "magic_buttons": bot_cache.get("magic_buttons") or [],
                 "triggers": bot_cache["triggers"],
                 "extra_admins": bot_cache["extra_admins"],
                 "welcome_msg": bot_cache["welcome_msg"],
@@ -411,6 +512,7 @@ def _sync_save_config():
                 "fsub_channels": bot_cache["fsub_channels"],
                 "log_channel": bot_cache.get("log_channel"),
                 "premium_emoji_enabled": bool(bot_cache.get("premium_emoji_enabled", True)),
+                "ad": bot_cache.get("ad") or {"enabled": False, "text": "", "photo": "", "buttons": []},
                 "premium_emojis": [
                     {"e": k, "id": v} for k, v in (bot_cache.get("premium_emojis") or {}).items()
                 ]
@@ -421,15 +523,14 @@ def _sync_save_config():
     bot_cache["mongo_ready"] = True
 
 
-def _sync_register_user(uid: int):
+def _sync_register_user(uid: int, name=None, username=None):
     _, usr_col = get_collections()
     if usr_col is None or not uid or is_admin_user(uid):
         return
-    usr_col.update_one(
-        {"_id": uid},
-        {"$setOnInsert": {"_id": uid, "joined_at": int(time.time())}},
-        upsert=True
-    )
+    upd = {"$setOnInsert": {"joined_at": int(time.time())}}
+    if name or username:
+        upd["$set"] = {"name": name or "", "username": username or ""}
+    usr_col.update_one({"_id": uid}, upd, upsert=True)
     bot_cache["mongo_ready"] = True
 
 
@@ -441,28 +542,29 @@ async def init_mongo_cache():
 
 
 async def persist_config():
-    bot_cache["cooldown"] = FIXED_COOLDOWN
     try:
         await asyncio.wait_for(asyncio.to_thread(_sync_save_config), timeout=10.0)
     except Exception:
         pass
 
 
-async def track_user_async(uid: int):
+async def track_user_async(uid: int, name=None, username=None):
     if not uid or is_admin_user(uid):
         return
-    if uid in known_users_set:
-        return
-    known_users_set.add(uid)
-    try:
-        await asyncio.wait_for(asyncio.to_thread(_sync_register_user, uid), timeout=8.0)
-    except Exception:
-        pass
+    changed = bool(name) and known_user_names.get(uid) != name
+    if name:
+        known_user_names[uid] = name
+    is_new = uid not in known_users_set
+    if is_new:
+        known_users_set.add(uid)
+    if is_new or changed:
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_sync_register_user, uid, name, username), timeout=8.0)
+        except Exception:
+            pass
 
 
 # ==================== 3D (PREMIUM) EMOJI ENGINE ====================
-# Bot ke saare HTML messages mein normal emoji ko premium/3D emoji se badal deta hai.
-# Zaroori: bot ke owner ke paas Telegram Premium hona chahiye.
 _PE_SPLIT_RE = re.compile(r'(<emoji id="\d+">.*?</emoji>|<code>.*?</code>|<pre>.*?</pre>)', re.DOTALL)
 
 
@@ -490,10 +592,18 @@ def _patch_client_for_premium_emojis():
     if getattr(Client, "_darkflix_pe_patched", False) is True:
         return
 
-    def _wrap(method_name: str, text_kw: str, text_pos: int):
+    def _wrap(method_name: str, text_kw: str, text_pos: int, swallow_not_modified: bool = False):
         orig = getattr(Client, method_name, None)
         if orig is None:
             return
+
+        async def _call(self, args, kwargs):
+            try:
+                return await orig(self, *args, **kwargs)
+            except Exception as e:
+                if swallow_not_modified and type(e).__name__ == "MessageNotModified":
+                    return None
+                raise
 
         @functools.wraps(orig)
         async def wrapper(self, *args, **kwargs):
@@ -513,24 +623,72 @@ def _patch_client_for_premium_emojis():
                 new_args, new_kwargs = args, kwargs
 
             if new_args == args and new_kwargs == kwargs:
-                return await orig(self, *args, **kwargs)
+                return await _call(self, args, kwargs)
             try:
-                return await orig(self, *new_args, **new_kwargs)
+                return await _call(self, new_args, new_kwargs)
             except FloodWait:
                 raise
             except Exception:
-                # premium emoji ki wajah se fail ho to normal emoji ke saath dobara bhejo
-                return await orig(self, *args, **kwargs)
+                return await _call(self, args, kwargs)
 
         setattr(Client, method_name, wrapper)
 
     _wrap("send_message", "text", 1)
-    _wrap("edit_message_text", "text", 2)
+    _wrap("edit_message_text", "text", 2, swallow_not_modified=True)
     _wrap("send_photo", "caption", 2)
     Client._darkflix_pe_patched = True
 
 
 _patch_client_for_premium_emojis()
+
+
+def _patch_callback_popup():
+    if getattr(CallbackQuery, "_darkflix_popup_patched", False) is True:
+        return
+    orig = getattr(CallbackQuery, "answer", None)
+    if orig is None:
+        return
+    names = ["text", "show_alert", "url", "cache_time"]
+
+    @functools.wraps(orig)
+    async def answer(self, *args, **kwargs):
+        if getattr(self, "_df_answered", False) is True:
+            return None
+        call_args, call_kwargs = args, kwargs
+        try:
+            if POPUP_ENABLED:
+                merged = dict(zip(names, args))
+                merged.update(kwargs)
+                u = getattr(self, "from_user", None)
+                skip = bool(merged.get("url")) or (
+                    not POPUP_FOR_ADMINS and u is not None and is_admin_user(getattr(u, "id", 0))
+                )
+                if not skip:
+                    text = merged.get("text") or ""
+                    if OWNER_USERNAME.lower() not in text.lower():
+                        room = 200 - len(OWNER_POPUP_LINE) - 2
+                        text = (text[:room] + "\n\n" if text else "") + OWNER_POPUP_LINE
+                    merged["text"] = text[:200]
+                    merged["show_alert"] = bool(POPUP_AS_ALERT)
+                    call_args, call_kwargs = (), merged
+        except Exception:
+            call_args, call_kwargs = args, kwargs
+        try:
+            self._df_answered = True
+        except Exception:
+            pass
+        try:
+            return await orig(self, *call_args, **call_kwargs)
+        except Exception as e:
+            if type(e).__name__ == "QueryIdInvalid":
+                return None
+            raise
+
+    setattr(CallbackQuery, "answer", answer)
+    CallbackQuery._darkflix_popup_patched = True
+
+
+_patch_callback_popup()
 
 
 # ==================== AUTO DELETE & AUTO REACTION HELPERS ====================
@@ -570,6 +728,309 @@ async def react_random(client: Client, message: Message):
         pass
 
 
+def _is_self_or_bot_message(message: Message) -> bool:
+    try:
+        if getattr(message, "outgoing", False) is True:
+            return True
+        u = getattr(message, "from_user", None)
+        if u is not None and (getattr(u, "is_self", False) is True or getattr(u, "is_bot", False) is True):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+# ==================== ADMIN HTML POSTS ====================
+_HTML_TAG_RE = re.compile(
+    r"</?(?:b|i|u|s|a|em|strong|code|pre|blockquote|tg-spoiler|tg-emoji|emoji|strike|del|ins|span)\b[^>]*>",
+    re.IGNORECASE
+)
+
+
+def admin_html_text(obj) -> str:
+    if not obj:
+        return ""
+    raw = str(obj)
+    if _HTML_TAG_RE.search(raw):
+        return raw
+    try:
+        return getattr(obj, "html", None) or raw
+    except Exception:
+        return raw
+
+
+async def send_post_to_chat(client, chat_id, kind, html, src_chat, src_msg, markup,
+                            uid=None, name=None, username=None):
+    if html and uid is not None:
+        html = render_user_vars(html, uid, name or "Friend", username)
+    if kind == "text":
+        return await client.send_message(
+            chat_id, html or "\u2063", parse_mode=enums.ParseMode.HTML,
+            reply_markup=markup, disable_web_page_preview=False
+        )
+    kwargs = dict(chat_id=chat_id, from_chat_id=src_chat, message_id=src_msg, reply_markup=markup)
+    if html is not None:
+        kwargs.update(caption=html, parse_mode=enums.ParseMode.HTML)
+    return await client.copy_message(**kwargs)
+
+
+# ==================== SMART TRIGGER ENGINE ====================
+_PUNCT_RE = re.compile(r"[^\w\s+]", re.UNICODE)
+
+
+def _norm_text(t) -> str:
+    t = (t or "").lower().replace("_", " ")
+    t = _PUNCT_RE.sub(" ", t)
+    t = re.sub(r"(.)\1{2,}", r"\1\1", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _squash(t: str) -> str:
+    return re.sub(r"(.)\1+", r"\1", t)
+
+
+def match_keywords(text, keywords):
+    n = _norm_text(text)
+    if not n:
+        return None
+    sq_text = _squash(n)
+    sq_tokens = sq_text.split()
+    n_tokens = n.split()
+    for kw in keywords or []:
+        k = _norm_text(kw)
+        if not k:
+            continue
+        sk = _squash(k)
+        # Exact token ya phrase match (chhote words jaise 'db', 'h', 'ky' ko bhi pakadta hai)
+        if k in n_tokens or sk in sq_tokens:
+            return kw
+        if re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", n):
+            return kw
+        if re.search(r"(?<!\w)" + re.escape(sk) + r"(?!\w)", sq_text):
+            return kw
+        if len(k.replace(" ", "")) >= 3 and (k in n or sk in sq_text):
+            return kw
+        if len(sk.replace(" ", "")) >= 3:
+            size = len(sk.split())
+            thr = 0.78 if len(sk) <= 5 else 0.75
+            for i in range(0, len(sq_tokens) - size + 1):
+                win = " ".join(sq_tokens[i:i + size])
+                if difflib.SequenceMatcher(None, sk, win).ratio() >= thr:
+                    return kw
+    return None
+
+
+SMART_INTENTS = [
+    {
+        "name": "price",
+        "keywords": [
+            "price", "prize", "rate", "kitne ka", "cost", "kya hai eska", "kya price", "plan",
+            "kimat", "kitna", "kitne", "prc", "charges", "amount", "paisa", "fees", "how much",
+            "kitna lagega", "kitne me", "kitne mein", "rate kya", "price kya", "prc kya", "kya rate",
+        ],
+        "messages": DEFAULT_TRIGGERS[0]["messages"],
+    },
+    {
+        "name": "stock",
+        "keywords": [
+            "hai kya", "hai ky", "h kya", "available", "avl", "avail", "stock", "stk", "ye chiz hai",
+            "mil jayega", "mil jaega", "milega", "hai bhai", "hai bro", "hai sir", "channel",
+            "db", "vault", "18+", "kya hai", "ky hai", "h ky"
+        ],
+        "messages": DEFAULT_TRIGGERS[1]["messages"],
+    },
+    {
+        "name": "greeting",
+        "max_words": 4,
+        "keywords": [
+            "hi", "hii", "hello", "hlo", "hey", "hy", "hlw", "namaste", "salam", "sir", "bhai",
+            "bro", "good morning", "gm", "good evening", "good night", "gn",
+        ],
+        "messages": [
+            f"<blockquote>👋 <b><i>{BRAND_NAME} • Welcome</i></b>\n\n"
+            "Hello {name}! Aapka message mil gaya ✅ Owner jald reply karenge.</blockquote>"
+        ],
+    },
+    {
+        "name": "thanks",
+        "max_words": 5,
+        "keywords": ["thanks", "thank you", "thx", "tnx", "shukriya", "dhanyavad", "thanku"],
+        "messages": [
+            f"<blockquote>💖 <b><i>{BRAND_NAME} • Welcome</i></b>\n\n"
+            "Aapka bahut shukriya {name}! Koi aur help chahiye to bata dein.</blockquote>"
+        ],
+    },
+    {
+        "name": "help",
+        "max_words": 8,
+        "keywords": ["help", "support", "problem", "issue", "not working", "error", "kaam nahi", "nahi chal"],
+        "messages": [
+            f"<blockquote>🛠️ <b><i>{BRAND_NAME} • Support</i></b>\n\n"
+            "Apni problem detail mein likh dein {name}, owner jald reply karenge.</blockquote>"
+        ],
+    },
+]
+
+
+def find_trigger(text):
+    for item in bot_cache.get("triggers", []):
+        hit = match_keywords(text, item.get("keywords", []))
+        if hit:
+            return hit, item.get("messages", [])
+    nwords = len(_norm_text(text).split())
+    for intent in SMART_INTENTS:
+        mw = intent.get("max_words")
+        if mw and nwords > mw:
+            continue
+        hit = match_keywords(text, intent["keywords"])
+        if hit:
+            return f"{intent['name']}: {hit}", intent["messages"]
+    return None
+
+
+async def send_trigger_replies(client, message, messages):
+    user = message.from_user
+    uid = user.id
+    now = time.time()
+    if now - user_trigger_last.get(uid, 0) < 0.6:
+        return False
+    user_trigger_last[uid] = now
+    if len(user_trigger_last) > 5000:
+        for k in list(user_trigger_last.keys())[:2500]:
+            user_trigger_last.pop(k, None)
+    last_markup = build_markup_from_rows(magic_rows("triggers"))
+    for i, m in enumerate(messages):
+        await message.reply(
+            render_vars(m, user),
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=last_markup if i == len(messages) - 1 else None,
+            disable_web_page_preview=True
+        )
+    return True
+
+
+# ==================== MAGIC BUTTONS ====================
+MAGIC_TARGETS = [
+    ("welcome", "🏠 Welcome Message"),
+    ("notice", "✅ Seen & Sent Notice"),
+    ("triggers", "⚡ Auto-Replies"),
+    ("ads", "📣 Ads"),
+    ("fsub", "🔒 FSub Prompt"),
+    ("sudo", "👑 Sudo Panel"),
+    ("all", "🌐 Everywhere (All User Msgs)"),
+]
+
+
+def magic_rows(target: str) -> list[list[dict]]:
+    rows: list[list[dict]] = []
+    for b in bot_cache.get("magic_buttons", []):
+        tgt = b.get("target")
+        if tgt != target and not (tgt == "all" and target != "sudo"):
+            continue
+        item = {"text": b["text"]}
+        if b.get("url"):
+            item["url"] = b["url"]
+        else:
+            item["callback_data"] = f"mb_{b['id']}"
+        if b.get("new_row", True) or not rows:
+            rows.append([item])
+        else:
+            rows[-1].append(item)
+    return rows
+
+
+def rows_to_buttons(rows: list[list[dict]]) -> list[list]:
+    out = []
+    for r in rows:
+        btns = []
+        for b in r:
+            if b.get("url"):
+                btns.append(InlineKeyboardButton(b["text"], url=b["url"]))
+            elif b.get("callback_data"):
+                btns.append(InlineKeyboardButton(b["text"], callback_data=b["callback_data"]))
+        if btns:
+            out.append(btns)
+    return out
+
+
+def parse_magic_text(raw_text: str) -> list[dict]:
+    items: list[dict] = []
+    for line in (raw_text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        first = True
+        for part in line.split("|"):
+            part = part.strip()
+            if " - " not in part:
+                continue
+            label, rest = part.split(" - ", 1)
+            label, rest = label.strip(), rest.strip()
+            if not label or not rest:
+                continue
+            entry = {"id": uuid.uuid4().hex[:8], "text": label[:40], "new_row": first}
+            if rest.lower().startswith("popup:"):
+                pop = rest[6:].strip()
+                if not pop:
+                    continue
+                entry["popup"] = pop[:190]
+            else:
+                url = rest
+                if url.startswith("t.me/"):
+                    url = "https://" + url
+                elif url.startswith("@"):
+                    url = "https://t.me/" + url.lstrip("@")
+                if not url.startswith(("http://", "https://", "tg://")):
+                    continue
+                entry["url"] = url
+            items.append(entry)
+            first = False
+    return items
+
+
+# ==================== ADS ENGINE ====================
+async def send_ad_to_user(client: Client, chat_id: int, user_id: int, force: bool = False,
+                          name=None, username=None) -> bool:
+    ad = bot_cache.get("ad") or {}
+    if not (ad.get("text") or ad.get("photo")):
+        return False
+    if not force:
+        if not ad.get("enabled"):
+            return False
+        now = time.time()
+        if now - user_ad_last.get(user_id, 0) < ADS_INTERVAL_SECONDS:
+            return False
+        user_ad_last[user_id] = now
+        if len(user_ad_last) > 5000:
+            for k in list(user_ad_last.keys())[:2500]:
+                user_ad_last.pop(k, None)
+    markup = build_markup_from_rows((ad.get("buttons") or []) + magic_rows("ads"))
+    text = render_user_vars(
+        ad.get("text") or "", user_id, name or known_user_names.get(user_id) or "Friend", username
+    )
+    try:
+        if ad.get("photo"):
+            await client.send_photo(
+                chat_id=chat_id,
+                photo=ad["photo"],
+                caption=text or None,
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=markup
+            )
+        else:
+            await client.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=markup,
+                disable_web_page_preview=True
+            )
+        return True
+    except Exception as e:
+        print(f"[Ad Send Error]: {e}")
+        return False
+
+
 # ==================== BUTTON PARSER & BUILDER HELPERS ====================
 def parse_buttons_text(raw_text: str) -> list[list[dict]]:
     rows = []
@@ -580,41 +1041,67 @@ def parse_buttons_text(raw_text: str) -> list[list[dict]]:
         row = []
         for part in line.split("|"):
             part = part.strip()
-            if " - " in part:
-                label, url = part.rsplit(" - ", 1)
-            elif "-" in part and ("http://" in part or "https://" in part or "t.me/" in part):
-                idx = part.find("http")
-                if idx == -1:
-                    idx = part.find("t.me/")
-                label = part[:idx].rstrip(" -:")
-                url = part[idx:]
-            else:
+            if " - " not in part:
                 continue
-
-            label = label.strip()
-            url = url.strip()
+            label, rest = part.rsplit(" - ", 1)
+            label, rest = label.strip(), rest.strip()
+            if not label or not rest:
+                continue
+            if rest.lower().startswith("popup:"):
+                pop_txt = rest[6:].strip()
+                if pop_txt:
+                    row.append({"text": label[:40], "popup": pop_txt[:190]})
+                continue
+            url = rest
             if url.startswith("t.me/"):
                 url = "https://" + url
             elif url.startswith("@"):
                 url = "https://t.me/" + url.lstrip("@")
-
-            if label and url.startswith(("http://", "https://", "tg://")):
-                row.append({"text": label, "url": url})
+            if url.startswith(("http://", "https://", "tg://")):
+                row.append({"text": label[:40], "url": url})
         if row:
             rows.append(row)
     return rows
 
 
+def _register_inline_popups(rows: list[list[dict]]) -> list[list[dict]]:
+    out_rows = []
+    temp_list = bot_cache.setdefault("_inline_popups", {})
+    for row in rows or []:
+        new_row = []
+        for b in row:
+            if not b.get("text"):
+                continue
+            if b.get("url"):
+                new_row.append({"text": b["text"], "url": b["url"]})
+            elif b.get("popup"):
+                pid = uuid.uuid4().hex[:8]
+                temp_list[pid] = b["popup"]
+                if len(temp_list) > 2000:
+                    for k in list(temp_list.keys())[:1000]:
+                        temp_list.pop(k, None)
+                new_row.append({"text": b["text"], "callback_data": f"pop_{pid}"})
+            elif b.get("callback_data"):
+                new_row.append({"text": b["text"], "callback_data": b["callback_data"]})
+        if new_row:
+            out_rows.append(new_row)
+    return out_rows
+
+
 def build_markup_from_rows(rows: list[list[dict]]) -> InlineKeyboardMarkup | None:
-    if not rows:
+    prepared = _register_inline_popups(rows)
+    if not prepared:
         return None
     kb = []
-    for row in rows:
-        btn_row = [
-            InlineKeyboardButton(b["text"], url=b["url"])
-            for b in row
-            if b.get("text") and b.get("url")
-        ]
+    for row in prepared:
+        btn_row = []
+        for b in row:
+            if not b.get("text"):
+                continue
+            if b.get("url"):
+                btn_row.append(InlineKeyboardButton(b["text"], url=b["url"]))
+            elif b.get("callback_data"):
+                btn_row.append(InlineKeyboardButton(b["text"], callback_data=b["callback_data"]))
         if btn_row:
             kb.append(btn_row)
     return InlineKeyboardMarkup(kb) if kb else None
@@ -645,55 +1132,66 @@ def build_fsub_keyboard(missing_channels: list[dict]) -> InlineKeyboardMarkup:
         link = ch.get("invite_link") or MAIN_CHANNEL_URL
         rows.append([InlineKeyboardButton(f"📢 Join {title}", url=link)])
     rows.append([InlineKeyboardButton("✅ Check Joined / Verify", callback_data="user_verify_fsub")])
+    rows.extend(rows_to_buttons(magic_rows("fsub")))
     return InlineKeyboardMarkup(rows)
 
 
 async def send_welcome_to_user(client: Client, target_msg: Message, user):
-    first_name = re.sub(r"[<>]", "", user.first_name or "Friend")
-    uname = f"@{user.username}" if user.username else "No Username"
     tpl = bot_cache.get("welcome_msg") or DEFAULT_WELCOME_MSG
-    try:
-        rendered = tpl.format(
-            name=first_name,
-            username=uname,
-            id=user.id,
-            brand=BRAND_NAME,
-            channel=MAIN_CHANNEL
-        )
-    except Exception:
-        rendered = tpl
+    if "built-in function id" in tpl:
+        tpl = DEFAULT_WELCOME_MSG
+    rendered = render_vars(tpl, user)
 
-    markup = build_markup_from_rows(bot_cache.get("welcome_buttons", []))
+    rows = [list(r) for r in bot_cache.get("welcome_buttons", [])]
+    extra_row = []
+    if not any(OWNER_URL.lower() in (b.get("url") or "").lower() for r in rows for b in r):
+        extra_row.append({"text": "👑 Contact Owner", "url": OWNER_URL})
+    extra_row.append({"text": "ℹ️ Bot Info", "callback_data": "user_info"})
+    rows.append(extra_row)
+    rows.extend(magic_rows("welcome"))
+    markup = build_markup_from_rows(rows)
+    if OWNER_USERNAME.lower() not in rendered.lower():
+        rendered += f"\n👑 <b>Owner:</b> {OWNER_USERNAME}"
     photo_ref = bot_cache.get("welcome_photo") or ""
+    chat_id = target_msg.chat.id
 
     if photo_ref:
         try:
             await client.send_photo(
-                chat_id=target_msg.chat.id,
+                chat_id=chat_id,
                 photo=photo_ref,
                 caption=rendered,
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=markup
             )
-            await log_outgoing_to_user(client, user.id, "Welcome Banner + Msg", rendered)
             return
         except Exception:
             pass
 
-    await target_msg.reply(
-        rendered,
-        parse_mode=enums.ParseMode.HTML,
-        reply_markup=markup,
-        disable_web_page_preview=True
-    )
-    await log_outgoing_to_user(client, user.id, "Welcome Msg", rendered)
+    try:
+        await client.send_message(
+            chat_id=chat_id,
+            text=rendered,
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=markup,
+            disable_web_page_preview=True
+        )
+    except Exception:
+        await client.send_message(
+            chat_id=chat_id,
+            text=re.sub(r"<[^>]+>", "", rendered),
+            parse_mode=enums.ParseMode.DISABLED,
+            reply_markup=markup,
+            disable_web_page_preview=True
+        )
 
 
 # ==================== DARKFLIX SUDO KEYBOARDS ====================
 def sudo_keyboard():
     fsub_badge = "ON 🟢" if bot_cache.get("fsub_enabled") else "OFF 🔴"
     pe_badge = "ON 🟢" if bot_cache.get("premium_emoji_enabled") else "OFF 🔴"
-    return InlineKeyboardMarkup([
+    ads_badge = "ON 🟢" if (bot_cache.get("ad") or {}).get("enabled") else "OFF 🔴"
+    kb = [
         [
             InlineKeyboardButton("👋 Welcome Msg", callback_data="sudo_welcome_menu"),
             InlineKeyboardButton("🔘 Welcome Buttons", callback_data="sudo_wbtn_menu")
@@ -711,23 +1209,25 @@ def sudo_keyboard():
             InlineKeyboardButton("👮 Manage Admins", callback_data="sudo_admins_menu")
         ],
         [
-            InlineKeyboardButton("🧾 Log Channel", callback_data="sudo_log_menu")
+            InlineKeyboardButton("🧾 Log Channel", callback_data="sudo_log_menu"),
+            InlineKeyboardButton("🪄 Magic Button", callback_data="sudo_magic_menu")
         ],
         [
             InlineKeyboardButton("📊 DarkFlix Stats", callback_data="sudo_stats"),
-            InlineKeyboardButton(f"⏱️ Cooldown: {FIXED_COOLDOWN}s 🔒", callback_data="sudo_cooldown")
+            InlineKeyboardButton(f"⏱️ Cooldown: {get_cooldown()}s", callback_data="sudo_cooldown")
         ],
         [
-            InlineKeyboardButton(f"✨ 3D Emoji: {pe_badge}", callback_data="sudo_pe_menu")
+            InlineKeyboardButton(f"✨ 3D Emoji: {pe_badge}", callback_data="sudo_pe_menu"),
+            InlineKeyboardButton(f"📣 Ads: {ads_badge}", callback_data="sudo_ads_menu")
         ],
         [
             InlineKeyboardButton("🗄️ Set DB", callback_data="sudo_set_db"),
             InlineKeyboardButton("🔄 Sync DB", callback_data="sudo_sync")
         ],
-        [
-            InlineKeyboardButton("❌ Close Panel", callback_data="sudo_close")
-        ]
-    ])
+    ]
+    kb.extend(rows_to_buttons(magic_rows("sudo")))
+    kb.append([InlineKeyboardButton("❌ Close Panel", callback_data="sudo_close")])
+    return InlineKeyboardMarkup(kb)
 
 
 def back_keyboard():
@@ -736,39 +1236,60 @@ def back_keyboard():
     ])
 
 
+def fsub_prompt_text(user) -> str:
+    return (
+        f"<blockquote>🔒 <b><i>{BRAND_NAME} • Channel Join Required</i></b>\n\n"
+        f"👋 Hello {mention_html(user)}, bot use karne ke liye pehle hamare official channel(s) "
+        f"join karein aur niche <b>Verify</b> dabayein:\n\n👑 Owner: {OWNER_USERNAME}</blockquote>"
+    )
+
+
 # ==================== STRICT COMMANDS & SUDO PANEL ====================
+@Client.on_message(filters.private & filters.text & filters.regex(r"^/") & ~filters.reply, group=-2)
+async def auto_delete_commands(client: Client, message: Message):
+    if _is_self_or_bot_message(message):
+        return
+    delete_later(message, CMD_DELETE_DELAY)
+
+
 @Client.on_message(filters.private & filters.command("start"), group=-1)
 async def strict_start_cmd(client: Client, message: Message):
     user = message.from_user
-    if not user:
+    if not user or _is_self_or_bot_message(message):
         return
-    delete_later(message, CMD_DELETE_DELAY)
     admin_states.pop(user.id, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
-        asyncio.create_task(init_mongo_cache())
-    if not is_admin_user(user.id, client):
-        asyncio.create_task(track_user_async(user.id))
+        _spawn(init_mongo_cache())
+    is_admin = is_admin_user(user.id, client)
+    if not is_admin:
+        is_new = user.id not in known_users_set
+        _spawn(track_user_async(user.id, _display_name(user), user.username))
         missing_fsub = await check_user_fsub(client, user.id)
         if missing_fsub:
-            safe_name = re.sub(r"[<>]", "", user.first_name or "User")
-            fsub_txt = f"Hello {safe_name}, channel join required before using bot."
             await message.reply(
-                f"<blockquote>🔒 <b><i>{BRAND_NAME} • Channel Join Required</i></b>\n\n"
-                f"👋 Hello <b>{safe_name}</b>, bot use karne ke liye pehle hamare official channel(s) join karein aur niche <b>Verify</b> dabayein:</blockquote>",
+                fsub_prompt_text(user),
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=build_fsub_keyboard(missing_fsub)
             )
-            await log_outgoing_to_user(client, user.id, "FSub Prompt", fsub_txt)
+            _spawn(log_event(client, "🔒", "USER STARTED BOT • FSUB PENDING", user=user))
             message.stop_propagation()
             return
+        _spawn(log_event(
+            client,
+            "🆕" if is_new else "🔁",
+            "NEW USER STARTED BOT" if is_new else "USER OPENED BOT (/start)",
+            user=user
+        ))
     await send_welcome_to_user(client, message, user)
+    if not is_admin:
+        _spawn(send_ad_to_user(client, message.chat.id, user.id,
+                               name=_display_name(user), username=user.username))
     message.stop_propagation()
 
 
 @Client.on_message(filters.private & filters.command("sudo") & dynamic_admin_filter, group=-1)
 async def strict_sudo_cmd(client: Client, message: Message):
     uid = message.from_user.id
-    delete_later(message, CMD_DELETE_DELAY)
     admin_states.pop(uid, None)
     if not bot_cache["mongo_ready"] and MONGO_URI:
         await init_mongo_cache()
@@ -777,10 +1298,59 @@ async def strict_sudo_cmd(client: Client, message: Message):
         f"<blockquote>👑 <b><i>{BRAND_NAME} MASTER SUDO PANEL</i></b>\n"
         f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n"
         f"🗄️ DB: <b>{db_status}</b> • 👮 Admins: <b>{len(get_all_admin_ids(client))}</b>\n"
-        f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b></blockquote>"
+        f"⏱️ Cooldown: <b>{get_cooldown()}s</b></blockquote>"
     )
     await message.reply(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
     message.stop_propagation()
+
+
+@Client.on_message(filters.private & ~dynamic_admin_filter & filters.command(ADMIN_ONLY_COMMANDS), group=-1)
+async def admin_command_blocked(client: Client, message: Message):
+    user = message.from_user
+    if not user or _is_self_or_bot_message(message):
+        return
+    try:
+        warn = await message.reply(
+            f"<blockquote>🚫 <b><i>{BRAND_NAME} • Access Denied</i></b>\n\n"
+            "Ye command sirf <b>Admin / Owner</b> ke liye hai.\n"
+            f"👑 Owner: {OWNER_USERNAME}</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+        delete_later(warn, AUTO_DELETE_SECONDS)
+    except Exception as e:
+        print(f"[Blocked Cmd Error]: {e}")
+    _spawn(log_event(client, "🚫", "ADMIN COMMAND BLOCKED", user=user, body=message.text))
+    message.stop_propagation()
+
+
+@Client.on_message(filters.private & ~dynamic_admin_filter & filters.text & filters.regex(r"^/([A-Za-z0-9_]+)"))
+async def unknown_user_command_warning(client: Client, message: Message):
+    user = message.from_user
+    if not user or _is_self_or_bot_message(message):
+        return
+    m = re.match(r"^/([A-Za-z0-9_]+)", (message.text or "").strip())
+    cmd_name = (m.group(1) if m else "").lower()
+    if cmd_name in KNOWN_BOT_COMMANDS:
+        return
+    try:
+        warn = await message.reply(
+            f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Invalid Command</i></b>\n\n"
+            f"<code>/{_esc(cmd_name)}</code> valid command nahi hai.\n"
+            "Bot use karne ke liye <code>/start</code> bhejein ya apna message likhein.\n"
+            f"👑 Owner: {OWNER_USERNAME}</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+        delete_later(warn, AUTO_DELETE_SECONDS)
+    except Exception as e:
+        print(f"[Unknown Cmd Warn Error]: {e}")
+    _spawn(log_event(
+        client,
+        "⚠️",
+        "INVALID USER COMMAND",
+        user=user,
+        fields=[("⌨️ Command", f"<code>/{_esc(cmd_name)}</code>")],
+        body=message.text
+    ))
 
 
 @Client.on_callback_query(filters.regex("^sudo_") & dynamic_admin_filter)
@@ -793,7 +1363,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         text = (
             f"<blockquote>👑 <b><i>{BRAND_NAME} MASTER SUDO PANEL</i></b>\n"
             f"📺 Channel: <code>{MAIN_CHANNEL}</code>\n"
-            f"⏱️ Cooldown: <b>{FIXED_COOLDOWN}s</b> (Locked)</blockquote>"
+            f"⏱️ Cooldown: <b>{get_cooldown()}s</b></blockquote>"
         )
         await query.message.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=sudo_keyboard())
         await query.answer()
@@ -854,6 +1424,68 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         query.data = "sudo_pe_menu"
         await handle_sudo_callbacks(client, query)
 
+    elif data == "sudo_ads_menu":
+        ad = bot_cache.get("ad") or {}
+        enabled = bool(ad.get("enabled"))
+        has_ad = bool(ad.get("text") or ad.get("photo"))
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                "🔴 Turn OFF Ads" if enabled else "🟢 Turn ON Ads",
+                callback_data="sudo_ads_toggle"
+            )],
+            [InlineKeyboardButton("➕ Set / Replace Ad", callback_data="sudo_ads_set")],
+            [InlineKeyboardButton("👁️ Preview Ad", callback_data="sudo_ads_preview")],
+            [InlineKeyboardButton("🗑️ Remove Ad", callback_data="sudo_ads_clear")],
+            [InlineKeyboardButton("🔙 Back to DarkFlix Sudo", callback_data="sudo_home")]
+        ])
+        await query.message.edit_text(
+            f"<blockquote>📣 <b><i>{BRAND_NAME} • ADS MANAGER</i></b>\n\n"
+            f"📡 Status: <b>{'ACTIVE 🟢' if enabled else 'DISABLED 🔴'}</b>\n"
+            f"🖼️ Ad Saved: <b>{'✅ Yes' if has_ad else '❌ No'}</b>"
+            f"{' (Photo)' if ad.get('photo') else ''}\n"
+            f"🔘 Ad Buttons: <b>{sum(len(r) for r in (ad.get('buttons') or []))}</b>\n"
+            f"⏱️ Frequency: <b>Har user ko {ADS_INTERVAL_SECONDS // 60} min mein max 1 baar</b>\n\n"
+            "💡 Ad users ko <code>/start</code> ke baad aur owner-reply notice ke saath dikhta hai.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=kb
+        )
+        await query.answer()
+
+    elif data == "sudo_ads_toggle":
+        ad = bot_cache.get("ad") or {"enabled": False, "text": "", "photo": "", "buttons": []}
+        if not ad.get("enabled") and not (ad.get("text") or ad.get("photo")):
+            await query.answer("Pehle 'Set / Replace Ad' se ad banayein!", show_alert=True)
+            return
+        ad["enabled"] = not ad.get("enabled", False)
+        bot_cache["ad"] = ad
+        await persist_config()
+        await query.answer(f"Ads {'ON 🟢' if ad['enabled'] else 'OFF 🔴'} kar diye gaye!", show_alert=True)
+        query.data = "sudo_ads_menu"
+        await handle_sudo_callbacks(client, query)
+
+    elif data == "sudo_ads_set":
+        admin_states[uid] = {"step": "await_ad_content"}
+        await query.message.edit_text(
+            f"<blockquote>📣 <b><i>{BRAND_NAME} • SET AD</i></b>\n\n"
+            "1️⃣ Apna ad (Text ya Photo + caption) yahan bhejein.\n"
+            "2️⃣ Phir ad ke niche lagane wale buttons maange jayenge.\n\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
+        await query.answer()
+
+    elif data == "sudo_ads_preview":
+        sent = await send_ad_to_user(client, query.message.chat.id, uid, force=True)
+        await query.answer("Preview bhej diya!" if sent else "Pehle ad set karein!", show_alert=not sent)
+
+    elif data == "sudo_ads_clear":
+        bot_cache["ad"] = {"enabled": False, "text": "", "photo": "", "buttons": []}
+        await persist_config()
+        await query.answer("Ad hata diya gaya!", show_alert=True)
+        query.data = "sudo_ads_menu"
+        await handle_sudo_callbacks(client, query)
+
     elif data == "sudo_log_menu":
         cur_log = bot_cache.get("log_channel") or "Not Set"
         admin_states[uid] = {"step": "await_log_channel"}
@@ -885,8 +1517,9 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.message.edit_text(
             f"<blockquote>👋 <b><i>{BRAND_NAME} • WELCOME MESSAGE &amp; BANNER</i></b>\n"
             f"🖼️ Banner Status: <b>{has_photo}</b>\n\n"
-            f"<b>Current Text Preview:</b>\n{cur_w}\n\n"
-            "💡 Variables: <code>{name}</code>, <code>{username}</code>, <code>{id}</code></blockquote>",
+            f"<b>Current Text Preview:</b>\n<code>{_esc(cur_w)[:700]}</code>\n\n"
+            "💡 Variables: <code>{name}</code> (clickable naam), <code>{username}</code>, <code>{id}</code>\n"
+            "💡 HTML tags bhi chalte hain (jaise &lt;b&gt;bold&lt;/b&gt;)</blockquote>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=kb
         )
@@ -939,7 +1572,9 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
             lines.append("📭 Abhi koi custom button set nahi hai.")
         else:
             for i, r in enumerate(rows, start=1):
-                row_txt = " | ".join(f"{b['text']} → {b['url']}" for b in r)
+                row_txt = " | ".join(
+                    f"{b['text']} → {b.get('url') or ('popup: ' + b.get('popup', ''))}" for b in r
+                )
                 lines.append(f"<b>Row {i}:</b> <code>{row_txt}</code>")
         lines.append("\n✨ Naye buttons set karne ya purane hatane ke liye niche button dabayein:</blockquote>")
 
@@ -956,9 +1591,10 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await query.message.edit_text(
             f"<blockquote>🔘 <b><i>{BRAND_NAME} • CREATE WELCOME BUTTONS</i></b>\n\n"
             "Har line mein ek row likhein:\n"
-            "<code>Button Name - https://t.me/allhty4ku</code>\n\n"
+            "<code>Button Name - https://t.me/allhty4ku</code>\n"
+            "<code>Popup Name - popup: Yahan popup text</code>\n\n"
             "Ek hi line mein 2 buttons ke liye <code>|</code> lagayein:\n"
-            "<code>📢 Channel - https://t.me/allhty4ku | 💬 Support - https://t.me/DarkVIPown</code>\n\n"
+            "<code>📢 Channel - https://t.me/allhty4ku | 💬 Info - popup: Hello</code>\n\n"
             "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=back_keyboard()
@@ -976,7 +1612,8 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         admin_states[uid] = {"step": "await_post_content"}
         await query.message.edit_text(
             f"<blockquote>📝 <b><i>{BRAND_NAME} • POST + BUTTONS CREATOR</i></b>\n\n"
-            "1️⃣ Pehle woh post (Text, Photo, Video ya Document) yahan bhejein jiske niche buttons lagane hain.\n\n"
+            "1️⃣ Pehle woh post (Text, Photo, Video ya Document / HTML post) yahan bhejein jiske niche buttons lagane hain.\n"
+            "💡 Text/caption mein <code>{name}</code> ya user ka naam clickable aayega.\n\n"
             "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=back_keyboard()
@@ -1157,7 +1794,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         guide = (
             f"<blockquote>➕ <b><i>{BRAND_NAME} • ADD AUTO-REPLY TRIGGER</i></b>\n\n"
             "1️⃣ Pehle trigger keywords comma (<code>,</code>) se alag karke bhejein.\n"
-            "<i>Example:</i> <code>price, rate, plan</code>\n\n"
+            "<i>Example:</i> <code>price, rate, plan, db</code>\n\n"
             "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>"
         )
         await query.message.edit_text(guide, parse_mode=enums.ParseMode.HTML, reply_markup=back_keyboard())
@@ -1186,15 +1823,148 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
             f"👮 Total Admins: <b>{len(get_all_admin_ids(client))}</b>\n"
             f"🔒 FSub Status: <b>{'ON 🟢' if bot_cache.get('fsub_enabled') else 'OFF 🔴'}</b> ({len(bot_cache.get('fsub_channels', []))} ch)\n"
             f"⚡ Active Triggers: <b>{len(bot_cache['triggers'])}</b>\n"
-            f"⏱️ Cooldown Time: <b>{FIXED_COOLDOWN}s</b> (Fixed)</blockquote>"
+            f"📣 Ads: <b>{'ON 🟢' if (bot_cache.get('ad') or {}).get('enabled') else 'OFF 🔴'}</b>\n"
+            f"⏱️ Cooldown Time: <b>{get_cooldown()}s</b></blockquote>"
         )
         await query.message.edit_text(stats_text, parse_mode=enums.ParseMode.HTML, reply_markup=back_keyboard())
         await query.answer()
 
     elif data == "sudo_cooldown":
-        bot_cache["cooldown"] = FIXED_COOLDOWN
-        await query.answer(f"Cooldown fixed at {FIXED_COOLDOWN}s (locked)", show_alert=True)
-        query.data = "sudo_stats"
+        cur = get_cooldown()
+        btn_rows, row = [], []
+        for sec in (3, 5, 10, 30, 60, 120):
+            row.append(InlineKeyboardButton(f"{'✅ ' if sec == cur else ''}{sec}s", callback_data=f"sudo_cd_{sec}"))
+            if len(row) == 3:
+                btn_rows.append(row)
+                row = []
+        if row:
+            btn_rows.append(row)
+        btn_rows.append([InlineKeyboardButton("✏️ Custom Seconds", callback_data="sudo_cd_custom")])
+        btn_rows.append([InlineKeyboardButton("🔙 Back to DarkFlix Sudo", callback_data="sudo_home")])
+        await query.message.edit_text(
+            f"<blockquote>⏱️ <b><i>{BRAND_NAME} • COOLDOWN SETTINGS</i></b>\n\n"
+            f"📌 Current: <b>{cur}s</b>\n"
+            "💡 Ek user ko \"Message Seen &amp; Sent\" notice itne second ke gap par milta hai.\n\n"
+            "👇 Naya time chunein:</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(btn_rows)
+        )
+        await query.answer()
+
+    elif data == "sudo_cd_custom":
+        admin_states[uid] = {"step": "await_cooldown_value"}
+        await query.message.edit_text(
+            f"<blockquote>✏️ <b><i>{BRAND_NAME} • CUSTOM COOLDOWN</i></b>\n\n"
+            "Seconds likhkar bhejein (1 se 3600 ke beech). Example: <code>15</code>\n\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
+        await query.answer()
+
+    elif data.startswith("sudo_cd_"):
+        try:
+            value = int(data.replace("sudo_cd_", ""))
+        except ValueError:
+            await query.answer("Invalid value", show_alert=True)
+            return
+        bot_cache["cooldown"] = max(1, min(value, 3600))
+        await persist_config()
+        await query.answer(f"Cooldown {bot_cache['cooldown']}s set ho gaya!", show_alert=True)
+        query.data = "sudo_cooldown"
+        await handle_sudo_callbacks(client, query)
+
+    elif data == "sudo_magic_menu":
+        n = len(bot_cache.get("magic_buttons", []))
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Add Magic Button", callback_data="sudo_mb_add")],
+            [InlineKeyboardButton(f"📋 Manage Buttons ({n})", callback_data="sudo_mb_list")],
+            [InlineKeyboardButton("🔙 Back to DarkFlix Sudo", callback_data="sudo_home")]
+        ])
+        await query.message.edit_text(
+            f"<blockquote>🪄 <b><i>{BRAND_NAME} • MAGIC BUTTON</i></b>\n\n"
+            f"🔘 Saved Buttons: <b>{n}</b>\n\n"
+            "💡 Yahan se aap bot ke kisi bhi message ya panel mein koi bhi random button "
+            "(link ya popup wala) jod sakte hain.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=kb
+        )
+        await query.answer()
+
+    elif data == "sudo_mb_add":
+        kb = [[InlineKeyboardButton(label, callback_data=f"sudo_mbt_{key}")] for key, label in MAGIC_TARGETS]
+        kb.append([InlineKeyboardButton("🔙 Back", callback_data="sudo_magic_menu")])
+        await query.message.edit_text(
+            f"<blockquote>🪄 <b><i>{BRAND_NAME} • BUTTON KAHAN LAGANA HAI?</i></b>\n\n"
+            "👇 Jis jagah button chahiye wo chunein:</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb)
+        )
+        await query.answer()
+
+    elif data.startswith("sudo_mbt_"):
+        key = data.replace("sudo_mbt_", "")
+        labels = dict(MAGIC_TARGETS)
+        if key not in labels:
+            await query.answer("Invalid target", show_alert=True)
+            return
+        admin_states[uid] = {"step": "await_magic_button", "target": key}
+        await query.message.edit_text(
+            f"<blockquote>🪄 <b><i>{BRAND_NAME} • NEW MAGIC BUTTON</i></b>\n\n"
+            f"📍 Jagah: <b>{labels[key]}</b>\n\n"
+            "Format (har line = nayi row):\n"
+            "🔗 Link: <code>Button Name - https://t.me/allhty4ku</code>\n"
+            "💬 Popup: <code>Button Name - popup: Yahan popup ka text</code>\n"
+            "Ek line mein 2 buttons: <code>A - https://x.com | B - popup: Hello</code>\n\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=back_keyboard()
+        )
+        await query.answer()
+
+    elif data == "sudo_mb_list":
+        items = bot_cache.get("magic_buttons", [])
+        labels = dict(MAGIC_TARGETS)
+        if not items:
+            await query.message.edit_text(
+                f"<blockquote>🪄 <b><i>{BRAND_NAME} • MAGIC BUTTONS</i></b>\n\n"
+                "📭 Abhi koi magic button nahi hai.</blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Add Magic Button", callback_data="sudo_mb_add")],
+                    [InlineKeyboardButton("🔙 Back", callback_data="sudo_magic_menu")]
+                ])
+            )
+            await query.answer()
+            return
+        lines = [f"<blockquote>🪄 <b><i>{BRAND_NAME} • MAGIC BUTTONS ({len(items)})</i></b>\n"]
+        kb = []
+        for i, b in enumerate(items, start=1):
+            kind_txt = f"popup: {b['popup']}" if b.get("popup") else b.get("url", "")
+            lines.append(
+                f"<b>{i}.</b> {_esc(b['text'])} → <code>{_esc(kind_txt)[:60]}</code>\n"
+                f"   📍 {labels.get(b.get('target'), b.get('target'))}"
+            )
+            kb.append([InlineKeyboardButton(f"🗑️ Remove #{i}: {b['text'][:16]}", callback_data=f"sudo_mbd_{b['id']}")])
+        lines.append("</blockquote>")
+        kb.append([InlineKeyboardButton("🔙 Back", callback_data="sudo_magic_menu")])
+        await query.message.edit_text(
+            "\n".join(lines),
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb)
+        )
+        await query.answer()
+
+    elif data.startswith("sudo_mbd_"):
+        bid = data.replace("sudo_mbd_", "")
+        before = len(bot_cache.get("magic_buttons", []))
+        bot_cache["magic_buttons"] = [b for b in bot_cache.get("magic_buttons", []) if b.get("id") != bid]
+        if len(bot_cache["magic_buttons"]) != before:
+            await persist_config()
+            await query.answer("Magic button hata diya gaya!", show_alert=True)
+        else:
+            await query.answer("Button pehle hi hata hua hai", show_alert=True)
+        query.data = "sudo_mb_list"
         await handle_sudo_callbacks(client, query)
 
     elif data == "sudo_close":
@@ -1209,7 +1979,6 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
 @Client.on_message(filters.private & filters.command("cancel"), group=-1)
 async def cancel_admin_state(client: Client, message: Message):
     uid = message.from_user.id
-    delete_later(message, CMD_DELETE_DELAY)
     if admin_states.pop(uid, None):
         await message.reply(
             f"<blockquote>🛑 <b><i>{BRAND_NAME} • Action Cancelled.</i></b></blockquote>",
@@ -1300,6 +2069,96 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             reply_markup=sudo_keyboard()
         )
 
+    elif step == "await_ad_content":
+        ad_text = ""
+        ad_photo = ""
+        if message.photo:
+            ad_photo = message.photo.file_id
+            ad_text = admin_html_text(message.caption)
+        elif message.text:
+            ad_text = admin_html_text(message.text)
+        else:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Text Ya Photo Bhejein</i></b></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        admin_states[uid] = {"step": "await_ad_buttons", "text": ad_text, "photo": ad_photo}
+        await message.reply(
+            f"<blockquote>🔘 <b><i>{BRAND_NAME} • Ad Buttons Bhejein</i></b>\n\n"
+            "Format:\n"
+            "<code>🔥 Visit - https://t.me/allhty4ku</code>\n"
+            "<code>💬 Info - popup: Yahan popup text</code>\n"
+            "<i>(Ek line mein 2 buttons ke liye <code>|</code> use karein)</i>\n\n"
+            "⚡ Bina button ke save karne ke liye <code>skip</code> likhein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML
+        )
+
+    elif step == "await_ad_buttons" and message.text:
+        raw_btn = message.text.strip()
+        rows = [] if raw_btn.lower() == "skip" else parse_buttons_text(raw_btn)
+        if raw_btn.lower() != "skip" and not rows:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Button Bhejein</i></b>\n\n"
+                "Format: <code>Text - https://link</code> ya <code>skip</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        bot_cache["ad"] = {
+            "enabled": True,
+            "text": state.get("text", ""),
+            "photo": state.get("photo", ""),
+            "buttons": rows
+        }
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>✅ <b><i>{BRAND_NAME} • Ad Saved &amp; Activated!</i></b>\n\n"
+            f"🔘 Buttons: <b>{sum(len(r) for r in rows)}</b>\n"
+            "👁️ Preview ke liye Ads menu mein <b>Preview Ad</b> dabayein.</blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_cooldown_value" and message.text:
+        raw_val = message.text.strip().lower().replace("s", "").strip()
+        if not raw_val.isdigit() or not (1 <= int(raw_val) <= 3600):
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Seconds Bhejein</i></b>\n\n"
+                "1 se 3600 ke beech koi number likhein. Example: <code>15</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        bot_cache["cooldown"] = int(raw_val)
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>✅ <b><i>{BRAND_NAME} • Cooldown Updated!</i></b>\n\n"
+            f"⏱️ Naya Cooldown: <b>{get_cooldown()}s</b></blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
+    elif step == "await_magic_button" and message.text:
+        target = state.get("target")
+        items = parse_magic_text(message.text)
+        if not items:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Format Bhejein</i></b>\n\n"
+                "<code>Button Name - https://link</code>\n"
+                "ya <code>Button Name - popup: text</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        for it in items:
+            it["target"] = target
+        bot_cache.setdefault("magic_buttons", []).extend(items)
+        await persist_config()
+        admin_states.pop(uid, None)
+        await message.reply(
+            f"<blockquote>🪄 <b><i>{BRAND_NAME} • Magic Button Added!</i></b>\n\n"
+            f"✅ Buttons Added: <b>{len(items)}</b>\n"
+            f"📍 Jagah: <b>{dict(MAGIC_TARGETS).get(target, target)}</b></blockquote>",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=sudo_keyboard()
+        )
+
     elif step == "await_db_uri" and message.text:
         raw_input = message.text.strip()
         admin_states.pop(uid, None)
@@ -1366,7 +2225,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             )
 
     elif step == "await_welcome_text" and message.text:
-        raw_html = message.text.html or message.text
+        raw_html = admin_html_text(message.text)
         bot_cache["welcome_msg"] = raw_html
         await persist_config()
         admin_states.pop(uid, None)
@@ -1418,39 +2277,55 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         )
 
     elif step == "await_post_content":
+        if message.text:
+            kind, html_src = "text", admin_html_text(message.text)
+        else:
+            kind = "media"
+            html_src = admin_html_text(message.caption) if message.caption else None
         admin_states[uid] = {
             "step": "await_post_buttons",
             "chat_id": message.chat.id,
-            "msg_id": message.id
+            "msg_id": message.id,
+            "kind": kind,
+            "html": html_src
         }
         await message.reply(
             f"<blockquote>🔘 <b><i>{BRAND_NAME} • Ab Is Post Ke Niche Lagane Wale Buttons Bhejein</i></b>\n\n"
             "Format:\n"
             "<code>🎬 Watch / Join - https://t.me/allhty4ku</code>\n"
+            "<code>💬 Info - popup: Yahan popup text</code>\n"
             "<i>(Ek hi line mein 2 buttons ke liye <code>|</code> use karein)</i>\n\n"
+            "⚡ Bina button ke <code>skip</code> likhein.\n"
             "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
 
     elif step == "await_post_buttons" and message.text:
-        parsed_rows = parse_buttons_text(message.text)
-        markup = build_markup_from_rows(parsed_rows)
-        if not markup:
+        raw_btn = message.text.strip()
+        is_skip = raw_btn.lower() == "skip"
+        parsed_rows = [] if is_skip else parse_buttons_text(raw_btn)
+        if not is_skip and not parsed_rows:
             return await message.reply(
                 f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Button Bhejein</i></b>\n\n"
-                "Format: <code>Text - https://link</code></blockquote>",
+                "Format: <code>Text - https://link</code> ya <code>skip</code></blockquote>",
                 parse_mode=enums.ParseMode.HTML
             )
-        src_chat = state["chat_id"]
-        src_msg = state["msg_id"]
+        markup = build_markup_from_rows(parsed_rows)
+        st = dict(state)
         admin_states.pop(uid, None)
-
-        await client.copy_message(
-            chat_id=uid,
-            from_chat_id=src_chat,
-            message_id=src_msg,
-            reply_markup=markup
-        )
+        try:
+            await send_post_to_chat(
+                client, uid, st["kind"], st["html"], st["chat_id"], st["msg_id"], markup,
+                uid=uid, name=_display_name(message.from_user), username=message.from_user.username
+            )
+        except Exception as e:
+            return await message.reply(
+                f"<blockquote>❌ <b><i>{BRAND_NAME} • Post Nahi Ban Paya</i></b>\n\n"
+                "HTML tags check karein (har <code>&lt;b&gt;</code> ka <code>&lt;/b&gt;</code> hona chahiye).\n"
+                f"🧾 <code>{_esc(str(e))[:200]}</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=sudo_keyboard()
+            )
         await message.reply(
             f"<blockquote>✅ <b><i>{BRAND_NAME} • Post + Buttons Ready!</i></b>\n\n"
             "👆 Upar wali post ko seedha apne channel ya group mein forward kar sakte hain.</blockquote>",
@@ -1507,8 +2382,11 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
 
     elif step == "await_new_admin_id":
         new_id = None
-        if message.forward_from:
-            new_id = message.forward_from.id
+        _fwd_u = getattr(message, "forward_from", None) or getattr(
+            getattr(message, "forward_origin", None), "sender_user", None
+        )
+        if _fwd_u is not None:
+            new_id = getattr(_fwd_u, "id", None)
         elif message.text and message.text.strip().isdigit():
             new_id = int(message.text.strip())
 
@@ -1558,7 +2436,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         )
 
     elif step == "await_messages" and message.text:
-        raw_msgs = [m.strip() for m in message.text.split("||") if m.strip()]
+        raw_msgs = [m.strip() for m in admin_html_text(message.text).split("||") if m.strip()]
         if not raw_msgs:
             return await message.reply(
                 f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Message Text Bhejein</i></b>\n\n"
@@ -1585,24 +2463,41 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         )
 
     elif step == "await_broadcast_msg":
+        if message.text:
+            kind, html_src = "text", admin_html_text(message.text)
+        else:
+            kind = "media"
+            html_src = admin_html_text(message.caption) if message.caption else None
         admin_states[uid] = {
             "step": "await_broadcast_buttons",
             "chat_id": message.chat.id,
-            "msg_id": message.id
+            "msg_id": message.id,
+            "kind": kind,
+            "html": html_src
         }
         await message.reply(
             f"<blockquote>🔘 <b><i>{BRAND_NAME} • Broadcast Buttons (Optional)</i></b>\n\n"
             "Agar broadcast ke niche buttons lagane hain toh bhejein:\n"
-            "<code>🎬 Join DarkFlix - https://t.me/allhty4ku</code>\n\n"
-            "⚡ Bina button ke bhejne ke liye <code>skip</code> likh kar bhejein.</blockquote>",
+            "<code>🎬 Join DarkFlix - https://t.me/allhty4ku</code>\n"
+            "<code>💬 Info - popup: Yahan popup text</code>\n\n"
+            "💡 Text mein <code>{name}</code> likhne par har user ka naam clickable aayega.\n"
+            "⚡ Bina button ke <code>skip</code> likhein.\n"
+            "❌ Cancel karne ke liye <code>/cancel</code> bhejein.</blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
 
     elif step == "await_broadcast_buttons" and message.text:
         raw_btn = message.text.strip()
-        markup = None if raw_btn.lower() == "skip" else build_markup_from_rows(parse_buttons_text(raw_btn))
-        src_chat = state["chat_id"]
-        src_msg = state["msg_id"]
+        is_skip = raw_btn.lower() == "skip"
+        parsed_rows = [] if is_skip else parse_buttons_text(raw_btn)
+        if not is_skip and not parsed_rows:
+            return await message.reply(
+                f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Valid Button Bhejein</i></b>\n\n"
+                "Format: <code>Text - https://link</code> ya <code>skip</code></blockquote>",
+                parse_mode=enums.ParseMode.HTML
+            )
+        markup = build_markup_from_rows(parsed_rows)
+        st = dict(state)
         admin_states.pop(uid, None)
 
         users = list(known_users_set)
@@ -1623,22 +2518,18 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
 
         for target_uid in users:
             try:
-                await client.copy_message(
-                    chat_id=target_uid,
-                    from_chat_id=src_chat,
-                    message_id=src_msg,
-                    reply_markup=markup
+                await send_post_to_chat(
+                    client, target_uid, st["kind"], st["html"], st["chat_id"], st["msg_id"], markup,
+                    uid=target_uid, name=known_user_names.get(target_uid)
                 )
                 sent_count += 1
                 await asyncio.sleep(0.1)
             except FloodWait as fw:
                 await asyncio.sleep(fw.value + 1)
                 try:
-                    await client.copy_message(
-                        chat_id=target_uid,
-                        from_chat_id=src_chat,
-                        message_id=src_msg,
-                        reply_markup=markup
+                    await send_post_to_chat(
+                        client, target_uid, st["kind"], st["html"], st["chat_id"], st["msg_id"], markup,
+                        uid=target_uid, name=known_user_names.get(target_uid)
                     )
                     sent_count += 1
                 except Exception:
@@ -1655,17 +2546,24 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
             parse_mode=enums.ParseMode.HTML,
             reply_markup=sudo_keyboard()
         )
-        await send_to_log_channel(
+        _spawn(log_event(
             client,
-            f"<blockquote>📢 <b><i>{BRAND_NAME} • BROADCAST SUMMARY</i></b>\n"
-            f"🤖 Via: <b>{_bot_source_label(client)}</b>\n"
-            f"✅ Delivered: <b>{sent_count}</b> • ⚠️ Failed: <b>{failed_count}</b></blockquote>"
-        )
+            "📢",
+            "BROADCAST COMPLETED",
+            user=message.from_user,
+            fields=[
+                ("✅ Delivered", f"<b>{sent_count}</b>"),
+                ("⚠️ Failed", f"<b>{failed_count}</b>"),
+                ("👥 Total Target", f"<b>{len(users)}</b>"),
+            ]
+        ))
 
 
-# ==================== USER FSUB VERIFY CALLBACK ====================
+# ==================== USER & MAGIC CALLBACKS ====================
 @Client.on_callback_query(filters.regex("^user_verify_fsub$"))
 async def verify_user_fsub_cb(client: Client, query: CallbackQuery):
+    if not query.from_user or _is_self_or_bot_message(query):
+        return
     uid = query.from_user.id
     missing = await check_user_fsub(client, uid)
     if missing:
@@ -1676,32 +2574,63 @@ async def verify_user_fsub_cb(client: Client, query: CallbackQuery):
         await query.message.delete()
     except Exception:
         pass
+    _spawn(log_event(client, "✅", "USER VERIFIED FSUB", user=query.from_user))
     await send_welcome_to_user(client, query.message, query.from_user)
+
+
+@Client.on_callback_query(filters.regex("^user_info$"))
+async def user_info_cb(client: Client, query: CallbackQuery):
+    u = query.from_user
+    name = _display_name(u) if u else "User"
+    uid = getattr(u, "id", 0)
+    await query.answer(f"👤 {name}\n🆔 ID: {uid}\n📺 {MAIN_CHANNEL}", show_alert=True)
+
+
+@Client.on_callback_query(filters.regex("^pop_"))
+async def inline_popup_cb(client: Client, query: CallbackQuery):
+    pid = query.data.replace("pop_", "", 1)
+    pop_text = (bot_cache.get("_inline_popups") or {}).get(pid) or f"{BRAND_NAME} • Info"
+    u = query.from_user
+    rendered = render_user_vars(pop_text, getattr(u, "id", 0), _display_name(u), getattr(u, "username", None))
+    clean_pop = re.sub(r"<[^>]+>", "", rendered)
+    await query.answer(clean_pop, show_alert=True)
+
+
+@Client.on_callback_query(filters.regex("^mb_"))
+async def magic_button_cb(client: Client, query: CallbackQuery):
+    bid = query.data.replace("mb_", "", 1)
+    btn = next((b for b in bot_cache.get("magic_buttons", []) if b.get("id") == bid), None)
+    if not btn:
+        await query.answer("Button expire ya remove ho chuka hai.", show_alert=True)
+        return
+    u = query.from_user
+    if btn.get("popup"):
+        rendered = render_user_vars(btn["popup"], getattr(u, "id", 0), _display_name(u), getattr(u, "username", None))
+        await query.answer(re.sub(r"<[^>]+>", "", rendered), show_alert=True)
+    elif btn.get("url"):
+        await query.answer(url=btn["url"])
+    else:
+        await query.answer("Done!", show_alert=False)
 
 
 # ==================== TRIGGER & USER FORWARDING HELPER ====================
 async def forward_message_to_admins(client: Client, message: Message, user_id: int, matched_kw: str | None = None):
     user = message.from_user
-    safe_name = re.sub(r"[<>]", "", (user.first_name if user else "User") or "User")
-    uname_html = f'<a href="https://t.me/{user.username}">@{user.username}</a>' if (user and user.username) else "No Username"
-    preview_txt = re.sub(r"[<>]", "", (message.text or message.caption or "[Media/File]"))[:500]
-    src_bot = _bot_source_label(client)
-    bot_id = getattr(getattr(client, "me", None), "id", 0)
+    uname_html = username_html(user) if (user and user.username) else "No Username"
+    preview_txt = _esc((message.text or message.caption or "[Media/File]")[:500])
 
     for adm_id in get_all_admin_ids(client):
         try:
             header_txt = (
                 f"<blockquote>⚡ <b><i>{BRAND_NAME} • Trigger Matched</i></b>\n"
-                f"🤖 Bot: <b>{src_bot}</b>\n"
-                f"🔑 Keyword: <code>{re.sub(r'[<>]', '', matched_kw)}</code>\n"
-                f"👤 User: <a href=\"tg://user?id={user_id}\"><b>{safe_name}</b></a> • {uname_html}\n"
+                f"🔑 Keyword: <code>{_esc(matched_kw)}</code>\n"
+                f"👤 User: {mention_html(user)} • {uname_html}\n"
                 f"🆔 User ID: <code>{user_id}</code>\n"
                 f"💬 Message: <code>{preview_txt}</code></blockquote>"
                 if matched_kw
                 else (
                     f"<blockquote>💬 <b><i>{BRAND_NAME} • User Message</i></b>\n"
-                    f"🤖 Bot: <b>{src_bot}</b>\n"
-                    f"👤 User: <a href=\"tg://user?id={user_id}\"><b>{safe_name}</b></a> • {uname_html}\n"
+                    f"👤 User: {mention_html(user)} • {uname_html}\n"
                     f"🆔 User ID: <code>{user_id}</code></blockquote>"
                 )
             )
@@ -1711,97 +2640,82 @@ async def forward_message_to_admins(client: Client, message: Message, user_id: i
                 parse_mode=enums.ParseMode.HTML,
                 disable_web_page_preview=True
             )
-            message_memory[(bot_id, adm_id, info_msg.id)] = user_id
+            message_memory[(adm_id, info_msg.id)] = user_id
 
             try:
                 fwd = await message.forward(adm_id)
-                message_memory[(bot_id, adm_id, fwd.id)] = user_id
+                message_memory[(adm_id, fwd.id)] = user_id
             except Exception:
                 copied = await message.copy(adm_id)
-                message_memory[(bot_id, adm_id, copied.id)] = user_id
+                message_memory[(adm_id, copied.id)] = user_id
         except Exception as e:
-            print(f"[Trigger Forward Error -> {adm_id}]: {e}")
-
-    if matched_kw:
-        await send_to_log_channel(
-            client,
-            f"<blockquote>⚡ <b><i>{BRAND_NAME} • TRIGGER EVENT LOG</i></b>\n"
-            f"🤖 Bot: <b>{src_bot}</b>\n"
-            f"🔑 Keyword: <code>{re.sub(r'[<>]', '', matched_kw)}</code>\n"
-            f"👤 User: {_user_link_html(user)} (<code>{user_id}</code>)\n"
-            f"💬 Incoming: <code>{preview_txt}</code></blockquote>"
-        )
+            print(f"[Forward Error -> {adm_id}]: {e}")
 
 
 # ==================== STRICT USER MESSAGES, FSUB & TRIGGERS ====================
 @Client.on_message(filters.private & ~dynamic_admin_filter & ~filters.command(["start", "sudo", "cancel"]))
 async def strict_user_message_handler(client: Client, message: Message):
-    if not bot_cache["mongo_ready"] and MONGO_URI:
-        asyncio.create_task(init_mongo_cache())
+    if _is_self_or_bot_message(message):
+        return
 
-    user_id = message.from_user.id
-    asyncio.create_task(track_user_async(user_id))
+    if not bot_cache["mongo_ready"] and MONGO_URI:
+        _spawn(init_mongo_cache())
+
+    user = message.from_user
+    user_id = user.id
+    _spawn(track_user_async(user_id, _display_name(user), user.username))
+    _spawn(react_random(client, message))
 
     missing_fsub = await check_user_fsub(client, user_id)
     if missing_fsub:
-        safe_name = re.sub(r"[<>]", "", message.from_user.first_name or "User")
         await message.reply(
-            f"<blockquote>🔒 <b><i>{BRAND_NAME} • Channel Join Required</i></b>\n\n"
-            f"👋 Hello <b>{safe_name}</b>, bot use karne ke liye pehle hamare official channel(s) join karein aur niche <b>Verify</b> dabayein:</blockquote>",
+            fsub_prompt_text(user),
             parse_mode=enums.ParseMode.HTML,
             reply_markup=build_fsub_keyboard(missing_fsub)
         )
-        await log_outgoing_to_user(client, user_id, "FSub Blocked User Msg", message.text or "[Media]")
+        _spawn(log_event(client, "🔒", "USER MESSAGE BLOCKED (FSUB)", user=user, body=message.text or message.caption or "[Media]"))
         return
 
-    if message.text and message.text.startswith("/"):
-        delete_later(message, CMD_DELETE_DELAY + 3)  # koi bhi command bot ke kaam ke baad delete
-    else:
-        _spawn(react_random(client, message))  # har user message par random emoji reaction
-
     matched_kw = None
-    if message.text and not message.text.startswith("/"):
-        text_lower = message.text.lower().strip()
-        for item in bot_cache["triggers"]:
-            hit = next((kw for kw in item["keywords"] if kw in text_lower), None)
-            if hit:
-                matched_kw = hit
-                for msg_text in item["messages"]:
-                    await message.reply(msg_text, parse_mode=enums.ParseMode.HTML)
-                    await log_outgoing_to_user(client, user_id, f"Auto-Reply ({hit})", msg_text)
-                break
+    trigger_msgs = None
+    raw_input = message.text or message.caption or ""
+    if raw_input and not raw_input.startswith("/"):
+        found_trig = find_trigger(raw_input)
+        if found_trig:
+            matched_kw, trigger_msgs = found_trig
+            await send_trigger_replies(client, message, trigger_msgs)
 
     try:
-        if matched_kw:
-            await forward_message_to_admins(client, message, user_id, matched_kw=matched_kw)
-        else:
-            await forward_message_to_admins(client, message, user_id, matched_kw=None)
+        await forward_message_to_admins(client, message, user_id, matched_kw=matched_kw)
+        _spawn(log_event(
+            client,
+            "⚡" if matched_kw else "📩",
+            "TRIGGER AUTO-REPLY SENT" if matched_kw else "USER MESSAGE RECEIVED",
+            user=user,
+            fields=[("🔑 Match", f"<code>{_esc(matched_kw)}</code>")] if matched_kw else None,
+            body=raw_input or "[Media/File]"
+        ))
 
         current_time = time.time()
-        if current_time - user_cooldowns.get(user_id, 0) >= FIXED_COOLDOWN:
-            wait_txt = f"{BRAND_NAME} • Owner Will Reply Soon.. ({MAIN_CHANNEL})"
+        cd_sec = get_cooldown()
+        if current_time - user_cooldowns.get(user_id, 0) >= cd_sec:
+            notice_markup = build_markup_from_rows(magic_rows("notice"))
             notice_msg = await message.reply(
-                f"<blockquote>✨ <b><i>{BRAND_NAME} • Message Seen &amp; Sent ✅</i></b>\n"
-                f"👑 Owner Will Reply Soon.. 💎\n"
+                f"<blockquote>✨ <b><i>{BRAND_NAME} • Owner Will Reply Soon</i></b>.. 💎\n"
                 f"📺 <code>{MAIN_CHANNEL}</code></blockquote>",
-                parse_mode=enums.ParseMode.HTML
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=notice_markup
             )
-            delete_later(notice_msg, AUTO_DELETE_SECONDS)
             user_cooldowns[user_id] = current_time
-            await log_outgoing_to_user(client, user_id, "Cooldown Notice Sent", wait_txt)
-        else:
-            await log_outgoing_to_user(
-                client,
-                user_id,
-                "Cooldown Active (Notice Skipped)",
-                f"User msg: {(message.text or message.caption or '[Media]')[:160]}"
-            )
+            delete_later(notice_msg, AUTO_DELETE_SECONDS)
+            _spawn(send_ad_to_user(client, message.chat.id, user_id,
+                                   name=_display_name(user), username=user.username))
 
         if len(message_memory) > MAX_MEMORY_LIMIT:
-            for key in list(message_memory.keys())[:80]:
+            for key in list(message_memory.keys())[:1000]:
                 del message_memory[key]
         if len(user_cooldowns) > MAX_MEMORY_LIMIT:
-            for key in list(user_cooldowns.keys())[:80]:
+            for key in list(user_cooldowns.keys())[:1000]:
                 del user_cooldowns[key]
 
     except Exception as e:
@@ -1814,6 +2728,8 @@ async def strict_user_message_handler(client: Client, message: Message):
 
 @Client.on_message(filters.private & dynamic_admin_filter & filters.reply)
 async def reply_to_user(client: Client, message: Message):
+    if _is_self_or_bot_message(message):
+        return
     replied_msg = message.reply_to_message
     if not replied_msg:
         return await message.reply(
@@ -1822,8 +2738,7 @@ async def reply_to_user(client: Client, message: Message):
             parse_mode=enums.ParseMode.HTML
         )
 
-    bot_id = getattr(getattr(client, "me", None), "id", 0)
-    user_id = message_memory.get((bot_id, message.chat.id, replied_msg.id))
+    user_id = message_memory.get((message.chat.id, replied_msg.id))
     if not user_id and replied_msg.forward_from:
         user_id = replied_msg.forward_from.id
     if not user_id:
@@ -1833,37 +2748,36 @@ async def reply_to_user(client: Client, message: Message):
         )
 
     try:
-        await message.copy(user_id)
-        delivered_msg = await message.reply(
+        u_name = known_user_names.get(user_id) or "User"
+        if message.text:
+            rendered_reply = render_user_vars(admin_html_text(message.text), user_id, u_name)
+            await client.send_message(
+                user_id, rendered_reply, parse_mode=enums.ParseMode.HTML, disable_web_page_preview=False
+            )
+        elif message.caption:
+            rendered_cap = render_user_vars(admin_html_text(message.caption), user_id, u_name)
+            await client.copy_message(
+                chat_id=user_id, from_chat_id=message.chat.id, message_id=message.id,
+                caption=rendered_cap, parse_mode=enums.ParseMode.HTML
+            )
+        else:
+            await message.copy(user_id)
+
+        await message.reply(
             f"<blockquote>✅ <b><i>{BRAND_NAME} • Delivered</i></b></blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
-        delete_later(delivered_msg, AUTO_DELETE_SECONDS)
-        await log_outgoing_to_user(
+        _spawn(log_event(
             client,
-            user_id,
-            f"Admin Reply (From {message.from_user.id})",
-            message.text or message.caption or "[Media Reply]",
-            source_msg=message
-        )
+            "📤",
+            "ADMIN REPLIED TO USER",
+            user=message.from_user,
+            fields=[("🎯 Target User", f"{mention_by_id(user_id, u_name)} (<code>{user_id}</code>)")],
+            body=message.text or message.caption or "[Media Reply]"
+        ))
     except Exception as e:
         safe_err = re.sub(r"[<>]", "", str(e))
         await message.reply(
             f"<blockquote>⚠️ <b><i>{BRAND_NAME} • Error Sending to User</i></b>\n\n<code>{safe_err}</code></blockquote>",
             parse_mode=enums.ParseMode.HTML
         )
-
-
-# ==================== CLONE FEATURE (DISABLED FOR NOW) ====================
-# Clone feature abhi band hai. Ye khali functions sirf isliye rakhe hain taaki
-# agar bot.py inhe call karta ho to bot crash na ho.
-async def start_single_clone(bot_token: str) -> tuple[bool, dict, str]:
-    return False, {}, "Clone feature disabled"
-
-
-async def stop_single_clone(bot_token: str):
-    return None
-
-
-async def auto_start_saved_clones():
-    return None
