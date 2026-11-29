@@ -875,25 +875,78 @@ async def send_trigger_replies(client, message, messages):
     if not user or not messages:
         return False
     uid = user.id
+    chat_id = message.chat.id if message.chat else uid
     now = time.time()
-    if now - user_trigger_last.get(uid, 0) < 0.3:
+    if now - user_trigger_last.get(uid, 0) < 0.25:
         return False
     user_trigger_last[uid] = now
     if len(user_trigger_last) > 5000:
         for k in list(user_trigger_last.keys())[:2500]:
             user_trigger_last.pop(k, None)
-    last_markup = build_markup_from_rows(magic_rows("triggers"))
-    for i, m in enumerate(messages):
+
+    try:
+        last_markup = build_markup_from_rows(magic_rows("triggers"))
+    except Exception as e:
+        print(f"[Trigger Markup Error]: {e}")
+        last_markup = None
+
+    delivered_any = False
+    for i, raw_m in enumerate(messages):
+        rendered = render_vars(raw_m, user)
+        markup = last_markup if i == len(messages) - 1 else None
+        sent_ok = False
+
         try:
             await message.reply(
-                render_vars(m, user),
+                rendered,
                 parse_mode=enums.ParseMode.HTML,
-                reply_markup=last_markup if i == len(messages) - 1 else None,
-                disable_web_page_preview=True
+                reply_markup=markup,
+                disable_web_page_preview=True,
             )
-        except Exception as e:
-            print(f"[Trigger Reply Error]: {e}")
-    return True
+            sent_ok = True
+        except FloodWait as fw:
+            await asyncio.sleep(int(getattr(fw, "value", 2)) + 1)
+            try:
+                await client.send_message(
+                    chat_id,
+                    rendered,
+                    parse_mode=enums.ParseMode.HTML,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                sent_ok = True
+            except Exception as e2:
+                print(f"[Trigger Retry Failed]: {e2}")
+        except Exception as e1:
+            print(f"[Trigger Reply Fallback -> send_message]: {e1}")
+            try:
+                await client.send_message(
+                    chat_id,
+                    rendered,
+                    parse_mode=enums.ParseMode.HTML,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                sent_ok = True
+            except Exception as e2:
+                print(f"[Trigger HTML Failed -> plain fallback]: {e2}")
+                plain_txt = re.sub(r"<[^>]+>", "", rendered).strip()
+                if plain_txt:
+                    try:
+                        await client.send_message(
+                            chat_id,
+                            plain_txt,
+                            parse_mode=enums.ParseMode.DISABLED,
+                            disable_web_page_preview=True,
+                        )
+                        sent_ok = True
+                    except Exception as e3:
+                        print(f"[Trigger Plain Failed]: {e3}")
+
+        if sent_ok:
+            delivered_any = True
+
+    return delivered_any
 
 
 # ==================== MAGIC BUTTONS ====================
@@ -2677,7 +2730,6 @@ async def strict_user_message_handler(client: Client, message: Message):
         if found_trig:
             matched_kw, trigger_msgs = found_trig
 
-    # Admin forward turant bhejein taaki delay na ho
     _spawn(forward_message_to_admins(client, message, user_id, matched_kw=matched_kw))
 
     if trigger_msgs:
