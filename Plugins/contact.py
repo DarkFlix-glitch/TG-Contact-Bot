@@ -76,10 +76,10 @@ OWNER_USERNAME = "@DarkVIPown"
 OWNER_URL = "https://t.me/DarkVIPown"
 ADS_INTERVAL_SECONDS = 600
 
-# ==================== BUTTON POPUP SETTINGS ====================
-POPUP_ENABLED = True
-POPUP_AS_ALERT = True
-POPUP_FOR_ADMINS = True
+# ==================== POPUP SETTINGS (DISABLED BY DEFAULT) ====================
+POPUP_ENABLED = False
+POPUP_AS_ALERT = False
+POPUP_FOR_ADMINS = False
 OWNER_POPUP_LINE = f"👑 Owner: {OWNER_USERNAME}"
 
 # ==================== COMMANDS & LOG SETTINGS ====================
@@ -113,7 +113,7 @@ def _normalize_admins(raw_admin):
 
 
 BASE_ADMIN_IDS = _normalize_admins(ADMIN)
-PRIMARY_ADMIN = BASE_ADMIN_IDS[0] if BASE_ADMIN_IDS else int(ADMIN)
+PRIMARY_ADMIN = BASE_ADMIN_IDS[0] if BASE_ADMIN_IDS else (int(ADMIN) if str(ADMIN).isdigit() else 0)
 
 user_cooldowns = {}
 user_ad_last = {}
@@ -258,7 +258,6 @@ def render_user_vars(text, uid, name="Friend", username=None):
             ("{brand}", BRAND_NAME), ("{channel}", MAIN_CHANNEL), ("{owner}", OWNER_USERNAME),
         ):
             text = text.replace(k, v)
-    # Agar post ya welcome mein pehle se plain name likha ho to usko bhi clickable banao
     plain_name = (name or "").strip()
     if plain_name and len(plain_name) >= 2 and plain_name.lower() not in ("user", "friend"):
         pattern = re.compile(
@@ -327,7 +326,10 @@ async def log_event(client, icon, title, user=None, user_id=None, fields=None, b
             disable_web_page_preview=True
         )
         if copy_msg is not None:
-            await copy_msg.copy(target)
+            try:
+                await copy_msg.copy(target)
+            except Exception:
+                pass
     except Exception as e:
         print(f"[Log Event Error]: {e}")
 
@@ -374,9 +376,9 @@ def _auto_fix_mongo_uri(raw_uri: str) -> tuple[str, list[str]]:
 def _new_mongo_client(uri: str) -> MongoClient:
     return MongoClient(
         uri,
-        serverSelectionTimeoutMS=8000,
-        connectTimeoutMS=8000,
-        socketTimeoutMS=10000,
+        serverSelectionTimeoutMS=6000,
+        connectTimeoutMS=6000,
+        socketTimeoutMS=8000,
         maxPoolSize=10
     )
 
@@ -536,14 +538,14 @@ def _sync_register_user(uid: int, name=None, username=None):
 
 async def init_mongo_cache():
     try:
-        await asyncio.wait_for(asyncio.to_thread(_sync_load_from_mongo), timeout=12.0)
+        await asyncio.wait_for(asyncio.to_thread(_sync_load_from_mongo), timeout=8.0)
     except Exception:
         pass
 
 
 async def persist_config():
     try:
-        await asyncio.wait_for(asyncio.to_thread(_sync_save_config), timeout=10.0)
+        await asyncio.wait_for(asyncio.to_thread(_sync_save_config), timeout=8.0)
     except Exception:
         pass
 
@@ -559,7 +561,7 @@ async def track_user_async(uid: int, name=None, username=None):
         known_users_set.add(uid)
     if is_new or changed:
         try:
-            await asyncio.wait_for(asyncio.to_thread(_sync_register_user, uid, name, username), timeout=8.0)
+            await asyncio.wait_for(asyncio.to_thread(_sync_register_user, uid, name, username), timeout=6.0)
         except Exception:
             pass
 
@@ -643,42 +645,23 @@ _patch_client_for_premium_emojis()
 
 
 def _patch_callback_popup():
+    """Double-answer error rokta hai; extra forced popup disabled hai."""
     if getattr(CallbackQuery, "_darkflix_popup_patched", False) is True:
         return
     orig = getattr(CallbackQuery, "answer", None)
     if orig is None:
         return
-    names = ["text", "show_alert", "url", "cache_time"]
 
     @functools.wraps(orig)
     async def answer(self, *args, **kwargs):
         if getattr(self, "_df_answered", False) is True:
             return None
-        call_args, call_kwargs = args, kwargs
-        try:
-            if POPUP_ENABLED:
-                merged = dict(zip(names, args))
-                merged.update(kwargs)
-                u = getattr(self, "from_user", None)
-                skip = bool(merged.get("url")) or (
-                    not POPUP_FOR_ADMINS and u is not None and is_admin_user(getattr(u, "id", 0))
-                )
-                if not skip:
-                    text = merged.get("text") or ""
-                    if OWNER_USERNAME.lower() not in text.lower():
-                        room = 200 - len(OWNER_POPUP_LINE) - 2
-                        text = (text[:room] + "\n\n" if text else "") + OWNER_POPUP_LINE
-                    merged["text"] = text[:200]
-                    merged["show_alert"] = bool(POPUP_AS_ALERT)
-                    call_args, call_kwargs = (), merged
-        except Exception:
-            call_args, call_kwargs = args, kwargs
         try:
             self._df_answered = True
         except Exception:
             pass
         try:
-            return await orig(self, *call_args, **call_kwargs)
+            return await orig(self, *args, **kwargs)
         except Exception as e:
             if type(e).__name__ == "QueryIdInvalid":
                 return None
@@ -801,18 +784,17 @@ def match_keywords(text, keywords):
         if not k:
             continue
         sk = _squash(k)
-        # Exact token ya phrase match (chhote words jaise 'db', 'h', 'ky' ko bhi pakadta hai)
         if k in n_tokens or sk in sq_tokens:
             return kw
         if re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", n):
             return kw
         if re.search(r"(?<!\w)" + re.escape(sk) + r"(?!\w)", sq_text):
             return kw
-        if len(k.replace(" ", "")) >= 3 and (k in n or sk in sq_text):
+        if len(k.replace(" ", "")) >= 2 and (k in n or sk in sq_text):
             return kw
-        if len(sk.replace(" ", "")) >= 3:
+        if len(sk.replace(" ", "")) >= 2:
             size = len(sk.split())
-            thr = 0.78 if len(sk) <= 5 else 0.75
+            thr = 0.75 if len(sk) <= 5 else 0.72
             for i in range(0, len(sq_tokens) - size + 1):
                 win = " ".join(sq_tokens[i:i + size])
                 if difflib.SequenceMatcher(None, sk, win).ratio() >= thr:
@@ -835,13 +817,13 @@ SMART_INTENTS = [
         "keywords": [
             "hai kya", "hai ky", "h kya", "available", "avl", "avail", "stock", "stk", "ye chiz hai",
             "mil jayega", "mil jaega", "milega", "hai bhai", "hai bro", "hai sir", "channel",
-            "db", "vault", "18+", "kya hai", "ky hai", "h ky"
+            "db", "vault", "18+", "kya hai", "ky hai", "h ky", "db hai kya", "db h kya"
         ],
         "messages": DEFAULT_TRIGGERS[1]["messages"],
     },
     {
         "name": "greeting",
-        "max_words": 4,
+        "max_words": 5,
         "keywords": [
             "hi", "hii", "hello", "hlo", "hey", "hy", "hlw", "namaste", "salam", "sir", "bhai",
             "bro", "good morning", "gm", "good evening", "good night", "gn",
@@ -853,7 +835,7 @@ SMART_INTENTS = [
     },
     {
         "name": "thanks",
-        "max_words": 5,
+        "max_words": 6,
         "keywords": ["thanks", "thank you", "thx", "tnx", "shukriya", "dhanyavad", "thanku"],
         "messages": [
             f"<blockquote>💖 <b><i>{BRAND_NAME} • Welcome</i></b>\n\n"
@@ -862,7 +844,7 @@ SMART_INTENTS = [
     },
     {
         "name": "help",
-        "max_words": 8,
+        "max_words": 10,
         "keywords": ["help", "support", "problem", "issue", "not working", "error", "kaam nahi", "nahi chal"],
         "messages": [
             f"<blockquote>🛠️ <b><i>{BRAND_NAME} • Support</i></b>\n\n"
@@ -890,9 +872,11 @@ def find_trigger(text):
 
 async def send_trigger_replies(client, message, messages):
     user = message.from_user
+    if not user or not messages:
+        return False
     uid = user.id
     now = time.time()
-    if now - user_trigger_last.get(uid, 0) < 0.6:
+    if now - user_trigger_last.get(uid, 0) < 0.3:
         return False
     user_trigger_last[uid] = now
     if len(user_trigger_last) > 5000:
@@ -900,12 +884,15 @@ async def send_trigger_replies(client, message, messages):
             user_trigger_last.pop(k, None)
     last_markup = build_markup_from_rows(magic_rows("triggers"))
     for i, m in enumerate(messages):
-        await message.reply(
-            render_vars(m, user),
-            parse_mode=enums.ParseMode.HTML,
-            reply_markup=last_markup if i == len(messages) - 1 else None,
-            disable_web_page_preview=True
-        )
+        try:
+            await message.reply(
+                render_vars(m, user),
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=last_markup if i == len(messages) - 1 else None,
+                disable_web_page_preview=True
+            )
+        except Exception as e:
+            print(f"[Trigger Reply Error]: {e}")
     return True
 
 
@@ -930,6 +917,8 @@ def magic_rows(target: str) -> list[list[dict]]:
         item = {"text": b["text"]}
         if b.get("url"):
             item["url"] = b["url"]
+        elif b.get("popup"):
+            item["popup"] = b["popup"]
         else:
             item["callback_data"] = f"mb_{b['id']}"
         if b.get("new_row", True) or not rows:
@@ -940,8 +929,9 @@ def magic_rows(target: str) -> list[list[dict]]:
 
 
 def rows_to_buttons(rows: list[list[dict]]) -> list[list]:
+    prepared = _register_inline_popups(rows)
     out = []
-    for r in rows:
+    for r in prepared:
         btns = []
         for b in r:
             if b.get("url"):
@@ -1399,7 +1389,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await persist_config()
         await query.answer(
             f"3D Emoji {'ON 🟢' if bot_cache['premium_emoji_enabled'] else 'OFF 🔴'} kar diya gaya!",
-            show_alert=True
+            show_alert=False
         )
         query.data = "sudo_pe_menu"
         await handle_sudo_callbacks(client, query)
@@ -1420,7 +1410,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
     elif data == "sudo_pe_clear":
         bot_cache["premium_emojis"] = {}
         await persist_config()
-        await query.answer("Saare 3D emoji hata diye gaye!", show_alert=True)
+        await query.answer("Saare 3D emoji hata diye gaye!", show_alert=False)
         query.data = "sudo_pe_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1454,12 +1444,12 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
     elif data == "sudo_ads_toggle":
         ad = bot_cache.get("ad") or {"enabled": False, "text": "", "photo": "", "buttons": []}
         if not ad.get("enabled") and not (ad.get("text") or ad.get("photo")):
-            await query.answer("Pehle 'Set / Replace Ad' se ad banayein!", show_alert=True)
+            await query.answer("Pehle 'Set / Replace Ad' se ad banayein!", show_alert=False)
             return
         ad["enabled"] = not ad.get("enabled", False)
         bot_cache["ad"] = ad
         await persist_config()
-        await query.answer(f"Ads {'ON 🟢' if ad['enabled'] else 'OFF 🔴'} kar diye gaye!", show_alert=True)
+        await query.answer(f"Ads {'ON 🟢' if ad['enabled'] else 'OFF 🔴'} kar diye gaye!", show_alert=False)
         query.data = "sudo_ads_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1477,12 +1467,12 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
 
     elif data == "sudo_ads_preview":
         sent = await send_ad_to_user(client, query.message.chat.id, uid, force=True)
-        await query.answer("Preview bhej diya!" if sent else "Pehle ad set karein!", show_alert=not sent)
+        await query.answer("Preview bhej diya!" if sent else "Pehle ad set karein!", show_alert=False)
 
     elif data == "sudo_ads_clear":
         bot_cache["ad"] = {"enabled": False, "text": "", "photo": "", "buttons": []}
         await persist_config()
-        await query.answer("Ad hata diya gaya!", show_alert=True)
+        await query.answer("Ad hata diya gaya!", show_alert=False)
         query.data = "sudo_ads_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1553,7 +1543,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
     elif data == "sudo_welcome_photo_rm":
         bot_cache["welcome_photo"] = ""
         await persist_config()
-        await query.answer("Welcome banner hata diya gaya (Text mode active)!", show_alert=True)
+        await query.answer("Welcome banner hata diya gaya (Text mode active)!", show_alert=False)
         query.data = "sudo_welcome_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1561,7 +1551,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         bot_cache["welcome_msg"] = DEFAULT_WELCOME_MSG
         bot_cache["welcome_photo"] = DEFAULT_WELCOME_PHOTO
         await persist_config()
-        await query.answer("Welcome message & banner default par reset ho gaye!", show_alert=True)
+        await query.answer("Welcome message & banner default par reset ho gaye!", show_alert=False)
         query.data = "sudo_welcome_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1604,7 +1594,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
     elif data == "sudo_wbtn_clear":
         bot_cache["welcome_buttons"] = []
         await persist_config()
-        await query.answer("Saare welcome buttons hata diye gaye!", show_alert=True)
+        await query.answer("Saare welcome buttons hata diye gaye!", show_alert=False)
         query.data = "sudo_wbtn_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1657,7 +1647,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         await persist_config()
         await query.answer(
             f"FSub {'ON 🟢' if bot_cache['fsub_enabled'] else 'OFF 🔴'} kar diya gaya!",
-            show_alert=True
+            show_alert=False
         )
         query.data = "sudo_fsub_menu"
         await handle_sudo_callbacks(client, query)
@@ -1680,7 +1670,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         if 0 <= idx < len(chs):
             removed = chs.pop(idx)
             await persist_config()
-            await query.answer(f"Removed: {removed.get('title')}", show_alert=True)
+            await query.answer(f"Removed: {removed.get('title')}", show_alert=False)
         query.data = "sudo_fsub_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1727,7 +1717,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         if target_id in bot_cache["extra_admins"]:
             bot_cache["extra_admins"].remove(target_id)
             await persist_config()
-            await query.answer(f"Admin {target_id} removed!", show_alert=True)
+            await query.answer(f"Admin {target_id} removed!", show_alert=False)
         query.data = "sudo_admins_menu"
         await handle_sudo_callbacks(client, query)
 
@@ -1744,7 +1734,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
 
     elif data == "sudo_sync":
         await init_mongo_cache()
-        await query.answer(f"{BRAND_NAME} DB Synced!", show_alert=True)
+        await query.answer(f"{BRAND_NAME} DB Synced!", show_alert=False)
         query.data = "sudo_stats"
         await handle_sudo_callbacks(client, query)
 
@@ -1783,9 +1773,9 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         if 0 <= idx < len(bot_cache["triggers"]):
             removed = bot_cache["triggers"].pop(idx)
             await persist_config()
-            await query.answer(f"Deleted: {removed['keywords'][0]}", show_alert=True)
+            await query.answer(f"Deleted: {removed['keywords'][0]}", show_alert=False)
         else:
-            await query.answer("Invalid trigger", show_alert=True)
+            await query.answer("Invalid trigger", show_alert=False)
         query.data = "sudo_triggers"
         await handle_sudo_callbacks(client, query)
 
@@ -1866,11 +1856,11 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         try:
             value = int(data.replace("sudo_cd_", ""))
         except ValueError:
-            await query.answer("Invalid value", show_alert=True)
+            await query.answer("Invalid value", show_alert=False)
             return
         bot_cache["cooldown"] = max(1, min(value, 3600))
         await persist_config()
-        await query.answer(f"Cooldown {bot_cache['cooldown']}s set ho gaya!", show_alert=True)
+        await query.answer(f"Cooldown {bot_cache['cooldown']}s set ho gaya!", show_alert=False)
         query.data = "sudo_cooldown"
         await handle_sudo_callbacks(client, query)
 
@@ -1906,7 +1896,7 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         key = data.replace("sudo_mbt_", "")
         labels = dict(MAGIC_TARGETS)
         if key not in labels:
-            await query.answer("Invalid target", show_alert=True)
+            await query.answer("Invalid target", show_alert=False)
             return
         admin_states[uid] = {"step": "await_magic_button", "target": key}
         await query.message.edit_text(
@@ -1961,9 +1951,9 @@ async def handle_sudo_callbacks(client: Client, query: CallbackQuery):
         bot_cache["magic_buttons"] = [b for b in bot_cache.get("magic_buttons", []) if b.get("id") != bid]
         if len(bot_cache["magic_buttons"]) != before:
             await persist_config()
-            await query.answer("Magic button hata diya gaya!", show_alert=True)
+            await query.answer("Magic button hata diya gaya!", show_alert=False)
         else:
-            await query.answer("Button pehle hi hata hua hai", show_alert=True)
+            await query.answer("Button pehle hi hata hua hai", show_alert=False)
         query.data = "sudo_mb_list"
         await handle_sudo_callbacks(client, query)
 
@@ -2174,11 +2164,11 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
         try:
             ok, err_detail, live_client = await asyncio.wait_for(
                 asyncio.to_thread(_test_mongo_connection_sync, fixed_uri),
-                timeout=20.0
+                timeout=12.0
             )
         except asyncio.TimeoutError:
             ok, live_client = False, None
-            err_detail = "Timeout (20s) - Atlas Network Access mein 0.0.0.0/0 allow karein"
+            err_detail = "Timeout - Atlas Network Access mein 0.0.0.0/0 allow karein"
 
         if ok:
             MONGO_URI = fixed_uri
@@ -2523,7 +2513,7 @@ async def handle_admin_wizard_inputs(client: Client, message: Message):
                     uid=target_uid, name=known_user_names.get(target_uid)
                 )
                 sent_count += 1
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.08)
             except FloodWait as fw:
                 await asyncio.sleep(fw.value + 1)
                 try:
@@ -2569,7 +2559,7 @@ async def verify_user_fsub_cb(client: Client, query: CallbackQuery):
     if missing:
         await query.answer("❌ Pehle upar diye gaye saare channels join karein!", show_alert=True)
         return
-    await query.answer("✅ Verified! Welcome to DarkFlix!", show_alert=False)
+    await query.answer("✅ Verified!", show_alert=False)
     try:
         await query.message.delete()
     except Exception:
@@ -2583,7 +2573,7 @@ async def user_info_cb(client: Client, query: CallbackQuery):
     u = query.from_user
     name = _display_name(u) if u else "User"
     uid = getattr(u, "id", 0)
-    await query.answer(f"👤 {name}\n🆔 ID: {uid}\n📺 {MAIN_CHANNEL}", show_alert=True)
+    await query.answer(f"👤 {name} • 🆔 {uid} • {MAIN_CHANNEL}", show_alert=False)
 
 
 @Client.on_callback_query(filters.regex("^pop_"))
@@ -2601,7 +2591,7 @@ async def magic_button_cb(client: Client, query: CallbackQuery):
     bid = query.data.replace("mb_", "", 1)
     btn = next((b for b in bot_cache.get("magic_buttons", []) if b.get("id") == bid), None)
     if not btn:
-        await query.answer("Button expire ya remove ho chuka hai.", show_alert=True)
+        await query.answer("Button expire ya remove ho chuka hai.", show_alert=False)
         return
     u = query.from_user
     if btn.get("popup"):
@@ -2658,11 +2648,14 @@ async def strict_user_message_handler(client: Client, message: Message):
     if _is_self_or_bot_message(message):
         return
 
+    user = message.from_user
+    if not user:
+        return
+    user_id = user.id
+
     if not bot_cache["mongo_ready"] and MONGO_URI:
         _spawn(init_mongo_cache())
 
-    user = message.from_user
-    user_id = user.id
     _spawn(track_user_async(user_id, _display_name(user), user.username))
     _spawn(react_random(client, message))
 
@@ -2683,19 +2676,23 @@ async def strict_user_message_handler(client: Client, message: Message):
         found_trig = find_trigger(raw_input)
         if found_trig:
             matched_kw, trigger_msgs = found_trig
-            await send_trigger_replies(client, message, trigger_msgs)
+
+    # Admin forward turant bhejein taaki delay na ho
+    _spawn(forward_message_to_admins(client, message, user_id, matched_kw=matched_kw))
+
+    if trigger_msgs:
+        _spawn(send_trigger_replies(client, message, trigger_msgs))
+
+    _spawn(log_event(
+        client,
+        "⚡" if matched_kw else "📩",
+        "TRIGGER AUTO-REPLY SENT" if matched_kw else "USER MESSAGE RECEIVED",
+        user=user,
+        fields=[("🔑 Match", f"<code>{_esc(matched_kw)}</code>")] if matched_kw else None,
+        body=raw_input or "[Media/File]"
+    ))
 
     try:
-        await forward_message_to_admins(client, message, user_id, matched_kw=matched_kw)
-        _spawn(log_event(
-            client,
-            "⚡" if matched_kw else "📩",
-            "TRIGGER AUTO-REPLY SENT" if matched_kw else "USER MESSAGE RECEIVED",
-            user=user,
-            fields=[("🔑 Match", f"<code>{_esc(matched_kw)}</code>")] if matched_kw else None,
-            body=raw_input or "[Media/File]"
-        ))
-
         current_time = time.time()
         cd_sec = get_cooldown()
         if current_time - user_cooldowns.get(user_id, 0) >= cd_sec:
